@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import { FLOW_URL, HOME_DIR, getFlowPage, inEnglish } from "./chrome.js";
-import type { Job } from "./queue.js";
+import type { Finish, Job } from "./queue.js";
 import { extractZip } from "./platform.js";
 import { agentModeEnabled, agentModeToggle, allMediaControl, completeAssetSelection, UI_NAMES, newPolicyRefusal, pickRadio as uiPickRadio, verifyResolution } from "./flow-ui.js";
 
@@ -820,6 +820,7 @@ let downloadsReady = false;
 // Playwright keeps a download in a per-connection temp file it can delete from under us; pointing Chrome itself at a
 // directory we own makes the bytes ours the moment they land.
 async function useOwnDownloadDir(page: Page): Promise<void> {
+  assertDownloadSafe();
   // Setting this once per process was not enough: another CDP client attaching resets it browser-wide, and Chrome
   // quietly goes back to ~/Downloads. Every file we "could not download" tonight was sitting there the whole time,
   // so this is re-asserted before every single download rather than cached behind a flag.
@@ -852,7 +853,7 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
   while (Date.now() < deadline) {
     // Every quarter second: an image is there in well under a second, and a size that held still across two checks
     // still proves Chrome has finished writing it.
-    await pause(page, 250);
+    await sleep(250);
     // Both places: ours, and Chrome's own folder for when the override has been reset behind our back.
     const candidates: string[] = [];
     for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) {
@@ -869,6 +870,7 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
       stable = { path, size };
     }
   }
+  uncertainDownload = true;
   throw new Error("Flow started the download but no file arrived in either the tool's folder or ~/Downloads.");
 }
 
@@ -1294,33 +1296,40 @@ async function renameTile(page: Page, tile: Locator, title: string): Promise<boo
   }
 }
 
-async function downloadTile(page: Page, target: Locator | TileResolver, targetStem: string, quality: DownloadQuality): Promise<string[]> {
+// Initiate a tile download while the caller owns the page. Return the file snapshot, not the long wait.
+async function startTileDownload(page: Page, target: Locator, quality: DownloadQuality): Promise<Set<string>> {
   await useOwnDownloadDir(page);
+  const before = downloadsNow();
+  const download = await openTileMenu(page, target, "Download");
+  await download.click({ timeout: 10_000 });
+  const original = page.getByRole("menuitem", { name: UI_NAMES.originalSize }).first();
+  if (await original.waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false)) {
+    const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: UI_NAMES.upscaled }).first();
+    if (quality === "upscaled" && !(await upscaled.isVisible().catch(() => false))) {
+      throw new Error("Requested upscale is not available in Flow.");
+    }
+    await (quality === "upscaled" ? upscaled : original).click();
+  }
+  return before;
+}
+
+function saveTileDownload(file: string, targetStem: string): string[] {
+  const kind = extensionOf(file);
+  if (kind === ".zip") return unpackTakes(file, targetStem);
+  const target = `${targetStem}${kind}`;
+  renameSync(file, target);
+  return [target];
+}
+
+async function downloadTile(page: Page, target: Locator | TileResolver, targetStem: string, quality: DownloadQuality): Promise<string[]> {
   const resolve: TileResolver = typeof target === "function" ? target : async () => target;
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const tile = await resolve();
-      const before = downloadsNow();
-      const download = await openTileMenu(page, tile, "Download");
-      await download.click({ timeout: 10_000 });
-      // Size submenu: "720p Original size" / "1K Original size", or the best upscale the plan allows.
-      const original = page.getByRole("menuitem", { name: UI_NAMES.originalSize }).first();
-      if (await original.waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false)) {
-        const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: UI_NAMES.upscaled }).first();
-        const wanted = quality === "upscaled" && (await upscaled.isVisible().catch(() => false)) ? upscaled : original;
-        await wanted.click();
-      }
-      // Upscales are rendered on demand, so they can take minutes to appear.
+      const before = await startTileDownload(page, tile, quality);
       const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000);
-      const kind = extensionOf(file);
-      let saved: string[];
-      if (kind === ".zip") saved = unpackTakes(file, targetStem);
-      else {
-        const target = `${targetStem}${kind}`;
-        renameSync(file, target);
-        saved = [target];
-      }
+      const saved = saveTileDownload(file, targetStem);
       await page.keyboard.press("Escape");
       await scrollToTop(page);
       return saved;
@@ -1424,6 +1433,18 @@ function withPage<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+let downloadLock: Promise<unknown> = Promise.resolve();
+let uncertainDownload = false;
+function withDownload<T>(fn: () => Promise<T>): Promise<T> {
+  const run = downloadLock.then(fn, fn);
+  downloadLock = run.catch(() => undefined);
+  return run;
+}
+function assertDownloadSafe(): void {
+  if (uncertainDownload) throw new Error("A previous Flow download timed out and may still arrive. Check Flow and the download folders, then restart Flow MCP before downloading again.");
+}
+export const downloadInProgress = () => uncertainDownload;
 
 // Generations given more time than one-at-a-time ones: Flow shares its render time between everything in flight.
 const INFLIGHT_IMAGE_TIMEOUT_MS = 6 * 60_000;
@@ -1532,15 +1553,15 @@ async function retrySlot(page: Page, slot: Slot, tile: WaveTile): Promise<boolea
 
 // The submit half: under the page lock, set everything up, press Start generation and claim the new tiles. Returns
 // the finish half, which the queue runs alongside other jobs.
-export async function submitGeneration(job: Job): Promise<() => Promise<string[]>> {
+export async function submitGeneration(job: Job): Promise<Finish> {
   const mine = await withPage(() => composeAndStart(job));
-  return () => finishGeneration(job, mine);
+  return (onRendered) => finishGeneration(job, mine, onRendered);
 }
 
 // Both halves back to back, for callers that want the files now (an agent batch's one-by-one fallback, a character
 // portrait).
 export async function runGeneration(job: Job): Promise<string[]> {
-  return (await submitGeneration(job))();
+  return (await submitGeneration(job))(() => {});
 }
 
 async function composeAndStart(job: Job): Promise<Slot[]> {
@@ -1629,7 +1650,7 @@ async function composeAndStart(job: Job): Promise<Slot[]> {
 }
 
 // The finish half: watch this job's own tiles, retry failures with Flow's Retry, then rename and download each one.
-async function finishGeneration(job: Job, mine: Slot[]): Promise<string[]> {
+async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void): Promise<string[]> {
   const s = job.params;
   const kind = s.type === "image" ? "image" : "video";
   const timeoutMs = s.type === "image" ? INFLIGHT_IMAGE_TIMEOUT_MS : INFLIGHT_VIDEO_TIMEOUT_MS;
@@ -1705,6 +1726,9 @@ async function finishGeneration(job: Job, mine: Slot[]): Promise<string[]> {
       throw new Error(`Flow failed this generation ${failures} time(s) ("${lastReason || "Sorry, this image/video failed to generate"}"). Nothing was charged. Try again later or reword the prompt.`);
     }
 
+    // Rendering no longer consumes a generation slot while the files are being fetched.
+    onRendered();
+    job.progress = "waiting for download";
     // Each take stands on its own: one that will not download no longer throws away the ones that did.
     mkdirSync(s.output_dir, { recursive: true });
     const files: string[] = [];
@@ -1713,7 +1737,16 @@ async function finishGeneration(job: Job, mine: Slot[]): Promise<string[]> {
     for (const [i, r] of ready.entries()) {
       const label = ready.length > 1 ? `${s.file_stem}-v${i + 1}` : s.file_stem;
       try {
-        files.push(...(await withPage(() => downloadSlot(job, r, mine, taken, label, `${job.id}-${i}`))));
+        job.progress = "waiting for download";
+        files.push(...(await withDownload(async () => {
+          assertDownloadSafe();
+          // Resolve and rename the take under the page lock; only the click needs the browser.
+          const pending = await withPage(() => downloadSlot(job, r, mine, taken, label, `${job.id}-${i}`));
+          job.progress = s.download_quality === "upscaled" ? "upscaling in Flow" : "downloading";
+          const file = await waitForDownloadedFile(pending.page, pending.before, s.download_quality === "upscaled" ? 600_000 : 180_000)
+            .catch((err) => { uncertainDownload = true; throw err; });
+          return saveTileDownload(file, join(s.output_dir, label));
+        })));
       } catch (err) {
         missed.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1777,11 +1810,10 @@ async function downloadSlot(
   taken: Set<string>,
   label: string,
   tag: string,
-): Promise<string[]> {
+): Promise<{ page: Page; before: Set<string> }> {
   const page = await getFlowPage();
   const s = job.params;
   const kind = s.type === "image" ? "image" : "video";
-  const stem = join(s.output_dir, label);
   const quality = s.download_quality ?? "original";
   const newTitle = `${basename(s.output_dir)}-${label}`;
   let known = seen.tile;
@@ -1806,7 +1838,7 @@ async function downloadSlot(
         ? async () => ((await tagged.count()) ? tagged : byHandle())
         : async () => byHandle().catch(async () => ((await tagged.count()) ? tagged : byHandle()));
       try {
-        return await downloadTile(page, resolve, stem, quality);
+        return { page, before: await startTileDownload(page, await resolve(), quality) };
       } catch (err) {
         if (/failed in Flow/.test(String(err))) throw err;
         firstError = err;
@@ -1824,7 +1856,7 @@ async function downloadSlot(
     if (!title && !(known.id && !known.id.startsWith("title:"))) throw firstError ?? new Error("The finished take has no title or id to look it up by.");
     if (!(await scrollUntil(page, target))) throw firstError ?? new Error(`"${title}" is not in Flow's grid any more.`);
     try {
-      return await downloadTile(page, async () => target, stem, quality);
+      return { page, before: await startTileDownload(page, target, quality) };
     } catch (err) {
       const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
       throw new Error(firstError ? `${why(firstError)}; looked up again by ${title ? `title "${title}"` : "media id"}: ${why(err)}` : why(err));
