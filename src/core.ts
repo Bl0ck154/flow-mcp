@@ -665,7 +665,7 @@ export class LocalCore implements Core {
   }
 
   async download({ project, assets, quality, collection }: Args<"download">) {
-    if (this.queue.busy) throw new Error(BUSY);
+    return this.queue.changeProject(async () => {
     if (!assets.length && !collection) throw new Error("Name the assets to download, or a collection.");
     const dir = projectDir(project);
     mkdirSync(dir, { recursive: true });
@@ -681,6 +681,7 @@ export class LocalCore implements Core {
       }
     }
     return { dir, files };
+    });
   }
 
   async assemble({ project, voice_lines, ...rest }: Args<"assemble">) {
