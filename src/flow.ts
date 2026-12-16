@@ -1314,6 +1314,22 @@ async function startTileDownload(page: Page, target: Locator, quality: DownloadQ
   return before;
 }
 
+async function backgroundTileDownload(
+  prepare: () => Promise<{ page: Page; target: Locator }>,
+  targetStem: string,
+  quality: DownloadQuality,
+  started?: () => void,
+): Promise<string[]> {
+  return withDownload(async () => {
+    const pending = await withPage(async () => {
+      const { page, target } = await prepare();
+      return { page, before: await startTileDownload(page, target, quality) };
+    });
+    started?.();
+    return finishTileDownload(pending.page, pending.before, targetStem, quality);
+  });
+}
+
 async function finishTileDownload(page: Page, before: Set<string>, targetStem: string, quality: DownloadQuality): Promise<string[]> {
   const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000)
     .catch((err) => { uncertainDownload = true; throw err; });
@@ -1755,15 +1771,12 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
     for (const { label, asset } of prepared) {
       try {
         job.progress = "waiting for download";
-        files.push(...(await withDownload(async () => {
-          const pending = await withPage(async () => {
-            const page = await getFlowPage();
-            await ensureProjectGrid(page);
-            const target = await findPreparedTile(page, asset);
-            return { page, before: await startTileDownload(page, target, s.download_quality ?? "original") };
-          });
+        files.push(...(await backgroundTileDownload(async () => {
+          const page = await getFlowPage();
+          await ensureProjectGrid(page);
+          return { page, target: await findPreparedTile(page, asset) };
+        }, join(s.output_dir, label), s.download_quality ?? "original", () => {
           job.progress = s.download_quality === "upscaled" ? "upscaling in Flow" : "downloading";
-          return finishTileDownload(pending.page, pending.before, join(s.output_dir, label), s.download_quality ?? "original");
         })));
       } catch (err) {
         missed.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
@@ -2035,15 +2048,23 @@ export async function listAssets(): Promise<FlowAsset[]> {
 
 // Downloads media that already exists in the project, matched by (the start of) its title.
 export async function downloadAsset(name: string, targetStem: string, quality: DownloadQuality): Promise<string[]> {
-  const state = await getFlowState();
-  if (!state.signedIn || !state.inProject) throw new Error(state.hint);
-  const page = await getFlowPage();
-  await ensureProjectGrid(page);
-  const matches = (a: FlowAsset) => a.name.toLowerCase().startsWith(name.toLowerCase());
-  const found = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
-  if (!found) throw new Error(`No asset whose title starts with "${name}". Use flow_assets to list titles.`);
-  if (found.kind === "scene") return downloadScene(page, found, targetStem);
-  return downloadTile(page, tileOf(page, found), targetStem, quality);
+  return withDownload(async () => {
+    const pending = await withPage(async () => {
+      const state = await getFlowState();
+      if (!state.signedIn || !state.inProject) throw new Error(state.hint);
+      const page = await getFlowPage();
+      await ensureProjectGrid(page);
+      const matches = (a: FlowAsset) => a.name.toLowerCase().startsWith(name.toLowerCase());
+      const found = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
+      if (!found) throw new Error(`No asset whose title starts with "${name}". Use flow_assets to list titles.`);
+      // A scene is exported inside its editor and pressing anything during the export can cancel it.
+      if (found.kind === "scene") return { files: await downloadScene(page, found, targetStem) };
+      return { page, before: await startTileDownload(page, tileOf(page, found), quality) };
+    });
+    if ("files" in pending && pending.files) return pending.files;
+    if (!pending.page || !pending.before) throw new Error("Missing download state.");
+    return finishTileDownload(pending.page, pending.before, targetStem, quality);
+  });
 }
 
 // Moves one item in the open project to Flow's Trash. Flow keeps it there with Restore and Delete permanently, so this
