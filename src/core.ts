@@ -437,7 +437,7 @@ export const shapes = {
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes, rendered, cancelRequested, trackingLost }: Job) => ({
+export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes, rendered, cancelRequested, trackingLost, tracking }: Job) => ({
   id,
   status,
   project: params.output_dir,
@@ -453,6 +453,7 @@ export const jobView = ({ id, status, params, files, attempts, credits, progress
   rendered,
   cancel_requested: cancelRequested,
   tracking_lost: trackingLost,
+  can_cancel: status === "queued" || (status === "running" && !!tracking && !rendered && !cancelRequested),
 });
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
