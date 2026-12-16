@@ -526,12 +526,15 @@ async function applySettings(page: Page, job: Job): Promise<number> {
   await pause(page, 600);
   if (s.type === "video" && s.resolution) await verifyResolution(page, s.resolution);
   // The quote is "<N> credits". Low balances add an "Add AI credits" banner link that the old /credits?$/ also matched.
-  const costText = await page.getByRole("link", { name: /^(?:\d[\d,]*\s+credits?|стільки кредитів:\s*\d+)$/i }).first().innerText();
+  const costText = await page.getByRole("link", { name: QUOTE_LINK }).first().innerText();
   const cost = Number(costText.match(/\d+/)?.[0] ?? NaN);
   await closeSettings(page);
   if (Number.isNaN(cost)) throw new Error(`Could not read the credit cost from Flow ("${costText}").`);
   return cost;
 }
+
+// The quote is a credit-price link, not the low-balance "Add AI credits" banner.
+export const QUOTE_LINK = /^(?:\d[\d,]*\s+credits?|стільки кредитів:\s*\d+)$/i;
 
 const ASSET_PREFIX = "asset:";
 
@@ -889,7 +892,7 @@ async function hoverTile(page: Page, tile: Locator, settleMs = 900): Promise<voi
 // Chrome's "allowAndName" writes each download under a bare id with NO extension, so there is nothing to copy from
 // the filename and everything was landing as .mp4 - including stills, which arrived as clip-01.mp4. Read the first
 // bytes instead and name the file after what it actually is.
-function extensionOf(file: string): string {
+export function extensionOf(file: string): string {
   const head = Buffer.alloc(12);
   const fd = openSync(file, "r");
   try {
@@ -1310,6 +1313,11 @@ async function startTileDownload(page: Page, target: Locator, quality: DownloadQ
       throw new Error("Requested upscale is not available in Flow.");
     }
     await (quality === "upscaled" ? upscaled : original).click().catch((err) => { uncertainDownload = true; throw err; });
+  } else if (quality === "upscaled") {
+    // The first click may already have triggered an original download. Do not label it as upscaled
+    // or allow a late, unidentifiable file to be picked up by the next download.
+    uncertainDownload = true;
+    throw new Error("Flow did not show the upscale size menu. The requested quality could not be confirmed.");
   }
   return before;
 }
@@ -1320,11 +1328,10 @@ async function backgroundTileDownload(
   quality: DownloadQuality,
   started?: () => void,
 ): Promise<string[]> {
-  return withDownload(async () => {
-    const pending = await withPage(async () => {
-      const { page, target } = await prepare();
-      return { page, before: await startTileDownload(page, target, quality) };
-    });
+  return splitDownload(async () => {
+    const { page, target } = await prepare();
+    return { page, before: await startTileDownload(page, target, quality) };
+  }, (pending) => {
     started?.();
     return finishTileDownload(pending.page, pending.before, targetStem, quality);
   });
@@ -1463,8 +1470,11 @@ function withDownload<T>(fn: () => Promise<T>): Promise<T> {
   downloadLock = run.catch(() => undefined);
   return run;
 }
+function splitDownload<T, R>(start: () => Promise<T>, finish: (pending: T) => Promise<R>): Promise<R> {
+  return withDownload(async () => finish(await withPage(start)));
+}
 function assertDownloadSafe(): void {
-  if (uncertainDownload) throw new Error("A previous Flow download timed out and may still arrive. Check Flow and the download folders, then restart Flow MCP before downloading again.");
+  if (uncertainDownload) throw new Error("A previous Flow download timed out and may still arrive. Check the download folders, close the dedicated Flow Chrome window, and restart Flow MCP before downloading again.");
 }
 
 
@@ -1843,10 +1853,10 @@ async function prepareDownloadSlot(
   const kind = job.params.type === "image" ? "image" : "video";
   const tile = pickTake(await slotView(page), mine, seen.slot, kind, taken);
   if (!tile) throw new Error("Could not identify the finished take in the grid; recover it with flow_download.");
-  const newTitle = `${basename(job.params.output_dir)}-${label}`;
+  const id = tile.id!.startsWith("title:") ? undefined : tile.id;
+  const newTitle = `${basename(job.params.output_dir)}-${label}${id ? "" : `-${job.id}`}`;
   const tagged = await tagTile(page, tile, tag);
   const renamed = await renameTile(page, tagged, newTitle).catch(() => false);
-  const id = tile.id!.startsWith("title:") ? undefined : tile.id;
   const name = renamed ? newTitle : tile.label;
   taken.add(renamed && !id ? `title:${newTitle}` : tile.id!);
   if (renamed) job.note = [job.note, `renamed in Flow to ${newTitle}`].filter(Boolean).join(" · ");
@@ -1860,7 +1870,7 @@ async function findPreparedTile(page: Page, asset: FlowAsset): Promise<Locator> 
   // Prefer a real media id. For videos with no id, use the exact title assigned above.
   const target = asset.id && !asset.id.startsWith("title:")
     ? mediaTile(page, asset.id)
-    : tileOf(page, asset);
+    : page.locator('flow-grid-tile-container[aria-label="' + asset.name.replace(/"/g, '\\"') + '"]:has([src])').first();
   if (!(await scrollUntil(page, target))) throw new Error(`"${asset.name}" is not in Flow's grid any more. Use flow_download to recover it.`);
   return target;
 }
@@ -1887,7 +1897,7 @@ async function prepareFreshVideo(page: Page, mediaId: string, job: Job): Promise
   if (!(await scrollUntil(page, tile))) throw new Error("The generated video could not be located; use flow_download to recover it.");
   const name = (await tile.getAttribute("aria-label")) ?? "";
   if (!mediaId.startsWith("title:")) return { name, kind: "video", id: mediaId };
-  const title = `${basename(job.params.output_dir)}-${job.params.file_stem}`;
+  const title = `${basename(job.params.output_dir)}-${job.params.file_stem}-${job.id}`;
   if (!(await renameTile(page, tile, title))) throw new Error(`Could not uniquely rename "${name}" in Flow; use flow_download to recover it.`);
   job.note = [job.note, `renamed in Flow to ${title}`].filter(Boolean).join(" · ");
   return { name: title, kind: "video" };
@@ -3123,4 +3133,4 @@ export async function openProject(id: string): Promise<{ id: string; url: string
 }
 
 // For scripts/test-downloads.mjs.
-export const downloadInternals = { downloadsNow, waitForDownloadedFile, DOWNLOAD_DIR, SYSTEM_DOWNLOADS };
+export const downloadInternals = { downloadsNow, waitForDownloadedFile, DOWNLOAD_DIR, SYSTEM_DOWNLOADS, splitDownload, withPage };
