@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
@@ -16,7 +16,27 @@ export const inEnglish = (url: string): string => {
 };
 const FLOW_HOSTS = /^https:\/\/(flow\.google\.com|labs\.google\/fx)/;
 export const HOME_DIR = process.env.FLOW_MCP_HOME ?? join(homedir(), ".flow-mcp");
-export const PROFILE_DIR = join(HOME_DIR, "chrome-profile");
+// Several Chrome profiles, one Google account each. The user picks which one Flow runs in (flow_profile); the
+// choice is remembered across restarts. "default" is the original chrome-profile folder.
+const ACTIVE_FILE = join(HOME_DIR, "active-profile");
+const PROFILE_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+export const profileDir = (name: string): string =>
+  join(HOME_DIR, name === "default" ? "chrome-profile" : `chrome-profile-${name}`);
+export function activeProfile(): string {
+  try {
+    const name = readFileSync(ACTIVE_FILE, "utf8").trim();
+    if (PROFILE_NAME.test(name)) return name;
+  } catch {}
+  return "default";
+}
+export function listProfiles(): string[] {
+  if (!existsSync(HOME_DIR)) return ["default"];
+  const names = readdirSync(HOME_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && /^chrome-profile(-|$)/.test(d.name))
+    .map((d) => (d.name === "chrome-profile" ? "default" : d.name.slice("chrome-profile-".length)));
+  return [...new Set(["default", ...names])].sort();
+}
+export const PROFILE_DIR = profileDir(activeProfile());
 export const CDP_PORT = Number(process.env.FLOW_MCP_CDP_PORT ?? 9333);
 const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
 
@@ -51,11 +71,12 @@ export function chromeExecutable(): string {
 
 async function launchChrome(): Promise<void> {
   const chromePath = chromeExecutable();
-  mkdirSync(PROFILE_DIR, { recursive: true });
+  const dir = profileDir(activeProfile());
+  mkdirSync(dir, { recursive: true });
   const child = spawn(
     chromePath,
     [
-      `--user-data-dir=${PROFILE_DIR}`,
+      `--user-data-dir=${dir}`,
       `--remote-debugging-port=${CDP_PORT}`,
       "--no-first-run",
       "--no-default-browser-check",
@@ -74,7 +95,17 @@ async function launchChrome(): Promise<void> {
 export async function getBrowser(): Promise<Browser> {
   if (browser?.isConnected()) return browser;
   if (!(await cdpUp())) await launchChrome();
-  browser = await chromium.connectOverCDP(CDP_URL);
+  try {
+    browser = await chromium.connectOverCDP(CDP_URL);
+  } catch (e) {
+    // On a Mac, Chrome keeps running after its last window is closed, and a new CDP connection then fails with
+    // "Browser context management is not supported" (seen 2026-12-07 when the Flow window had no tabs left).
+    // Opening one tab through DevTools' own endpoint brings a window back; then connect again.
+    if (!/context management is not supported/i.test(String(e))) throw e;
+    await fetch(`${CDP_URL}/json/new?${inEnglish(FLOW_URL)}`, { method: "PUT" }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 2500));
+    browser = await chromium.connectOverCDP(CDP_URL);
+  }
   return browser;
 }
 
@@ -82,7 +113,10 @@ export async function getFlowPage(): Promise<Page> {
   const b = await getBrowser();
   const context = b.contexts()[0];
   if (!context) throw new Error("Chrome has no browser context; restart the Flow Chrome window.");
-  const existing = context.pages().find((p) => FLOW_HOSTS.test(p.url()));
+  // FLOW_MCP_TAB (part of an address) makes a test copy drive its own tab and never the shared Flow window.
+  const only = process.env.FLOW_MCP_TAB;
+  const existing = context.pages().find((p) => FLOW_HOSTS.test(p.url()) && (!only || p.url().includes(only)));
+  if (only && !existing) throw new Error(`No Flow tab whose address contains "${only}" (FLOW_MCP_TAB).`);
   if (existing) {
     await ensureEnglish(existing);
     return existing;
@@ -111,4 +145,26 @@ export async function ensureEnglish(page: Page): Promise<void> {
   if (after && !/^en\b/i.test(after)) {
     console.error(`flow-mcp: Flow is showing in "${after}" and would not switch to English; continuing with localized button names.`);
   }
+}
+
+// Closes the Flow Chrome (the one on the CDP port, which flow-mcp itself launched) and starts it again on another
+// profile. The new profile is empty until the user signs in to Google in that window themselves.
+export async function switchProfile(name: string): Promise<{ profile: string; previous: string; new_profile: boolean }> {
+  if (!PROFILE_NAME.test(name)) throw new Error("Profile name: letters, digits, - and _ only, up to 32 characters.");
+  const previous = activeProfile();
+  const isNew = !existsSync(profileDir(name));
+  if (await cdpUp()) {
+    try {
+      const b = browser?.isConnected() ? browser : await chromium.connectOverCDP(CDP_URL);
+      const s = await b.newBrowserCDPSession();
+      await s.send("Browser.close").catch(() => undefined);
+    } catch {}
+    browser = null;
+    for (let i = 0; i < 40 && (await cdpUp()); i++) await new Promise((r) => setTimeout(r, 250));
+    if (await cdpUp()) throw new Error(`The Flow Chrome on port ${CDP_PORT} did not close. Close that window and try again.`);
+  }
+  mkdirSync(HOME_DIR, { recursive: true });
+  writeFileSync(ACTIVE_FILE, name);
+  await launchChrome();
+  return { profile: name, previous, new_profile: isNew };
 }

@@ -1,7 +1,7 @@
 import type { Locator, Page } from "playwright-core";
 
 // Verified UI variants: the old English button and the current Ukrainian checkbox.
-const AGENT_NAME = /^(?:Agent|Агент)$/i;
+const AGENT_NAME = /^(?:(?:Flow )?Agent|Агент)$/i;
 
 // Accessible names mapped from the English UI and Ukrainian UI (2026-10-14).
 export const UI_NAMES = {
@@ -16,7 +16,7 @@ export const UI_NAMES = {
   clearPrompt: /^(?:Clear prompt|Очистити запит)$/,
   addIngredients: /^(?:Add ingredients to the prompt box|Додати інгредієнти у вікно запиту)$/,
   addMediaMenu: /^(?:Add media menu|Меню "Додати медіафайл")$/,
-  settings: /^(?:Settings|Налаштування)$/,
+  settings: /^(?:(?:Agent s|S)ettings|Налаштування)$/,
   firstFrame: /^(?:Start|Початок)$/,
   lastFrame: /^(?:End|Кінець)$/,
   addToPrompt: /^(?:Add to prompt|Додати до запиту)$/,

@@ -1,11 +1,12 @@
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
-import { HOME_DIR, getFlowPage, inEnglish } from "./chrome.js";
+import { FLOW_URL, HOME_DIR, getFlowPage, inEnglish } from "./chrome.js";
 import type { Job } from "./queue.js";
 import { extractZip } from "./platform.js";
-import { agentModeEnabled, agentModeToggle, allMediaControl, completeAssetSelection, UI_NAMES, newPolicyRefusal, openTileDownloadMenu, pickRadio, verifyResolution } from "./flow-ui.js";
+import { agentModeEnabled, agentModeToggle, allMediaControl, completeAssetSelection, UI_NAMES, newPolicyRefusal, pickRadio as uiPickRadio, verifyResolution } from "./flow-ui.js";
 
 export interface FlowState {
   url: string;
@@ -17,7 +18,6 @@ export interface FlowState {
   hint?: string;
 }
 
-const IMAGE_TIMEOUT_MS = 3 * 60_000;
 const VIDEO_TIMEOUT_MS = 12 * 60_000;
 const FAILURE_TEXT = /failed|couldn.t|unable/i;
 
@@ -32,7 +32,7 @@ export async function getFlowState(detailed = false): Promise<FlowState> {
   const inProject = /\/project\//.test(url);
   const state: FlowState = { url, signedIn, inProject };
   if (!signedIn) state.hint = "Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.";
-  else if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";
+  else if (!inProject) state.hint = "Signed in, but no project is open. Use flow_open_project with its link or flow_new_project to start an empty project.";
   else if (detailed) {
     state.plan = await page.getByRole("button", { name: UI_NAMES.accountDetails }).innerText().then((t) => t.trim().split("\n")[0], () => undefined);
     state.credits_remaining = await readCredits(page).catch(() => undefined);
@@ -44,10 +44,52 @@ export async function getFlowState(detailed = false): Promise<FlowState> {
 // Menus close on Escape; the account panel does not and needs its own close button.
 async function dismissOverlays(page: Page): Promise<void> {
   await leaveSideMenu(page);
+  await closeWhatsNew(page);
   await page.keyboard.press("Escape");
   const closePanel = page.getByRole("button", { name: UI_NAMES.closeAccountPanel });
   if (await closePanel.isVisible().catch(() => false)) await closePanel.click({ timeout: 5000 }).catch(() => {});
   await clearBackdrops(page);
+}
+
+// Flow's "What's new" popup (mapped 2026-12-06 after every image job of another app failed on 'Settings trigger').
+// After an update Flow opens dialog "What's new" (`flow-change-log-modal`) over the project once: an iframe of slides
+// whose `Next` controls are labels with role=button, and below it `View all changelogs` (closes it and leaves the
+// project for /changelogs) and `Get started`. Escape and the blurred backdrop do nothing and `Get started` stays
+// disabled until the last slide has been shown, so the page behind it cannot be used and every step waits out its
+// timeout. This pages through the slides and presses Get started; if that never enables, View all changelogs closes
+// it and the project is loaded again.
+export async function closeWhatsNew(page: Page): Promise<boolean> {
+  const modal = page.locator("flow-change-log-modal");
+  if (!(await modal.count().catch(() => 0))) return false;
+  if (process.env.FLOW_MCP_DEBUG) console.error("[flow-mcp] closing Flow's What's new popup");
+  const start = modal.getByRole("button", { name: "Get started" });
+  const slides = modal.frameLocator("iframe");
+  for (let i = 0; i < 15 && !(await start.isEnabled().catch(() => false)); i++) {
+    const next = slides.getByRole("button", { name: "Next" }).locator("visible=true").first();
+    if (!(await next.count().catch(() => 0))) {
+      await pause(page, 700);
+      continue;
+    }
+    await next.click({ timeout: 3000 }).catch(() => {});
+    await pause(page, 600);
+  }
+  if (await start.isEnabled().catch(() => false)) {
+    await start.click({ timeout: 5000 }).catch(() => {});
+  } else {
+    const back = page.url();
+    const all = modal.getByRole("button", { name: "View all changelogs" });
+    if (await all.count()) {
+      await all.click({ timeout: 5000 }).catch(() => {});
+      await page.waitForURL(/\/changelogs/, { timeout: 10_000 }).catch(() => {});
+      await page.goto(inEnglish(back), { waitUntil: "domcontentloaded" });
+      await pause(page, 2500);
+    }
+  }
+  await modal.waitFor({ state: "detached", timeout: 8000 }).catch(() => {});
+  if (await modal.count().catch(() => 0)) {
+    throw new Error("Flow is showing its \"What's new\" popup and it would not close. Close it in the Flow window (page through it and press Get started), then try again.");
+  }
+  return true;
 }
 
 // Some of Flow's menus ignore Escape (the agent's model menu did, 2026-10-13), and the invisible backdrop behind an
@@ -61,26 +103,41 @@ async function clearBackdrops(page: Page): Promise<void> {
   }
 }
 
+// The agent's switch was renamed "Agent" -> "Flow Agent" (seen 2026-11-21); either name, and nothing else, is it.
+
 // The agent's own image model, set to the newest Nano Banana like single images. Best effort: a batch never fails over it.
+// Since 2026-11-21 it is a radio group "Model" inside the "Image defaults" sub-panel (radios "🍌 Nano Banana 2.1" ...).
 async function pickAgentImageModel(page: Page): Promise<void> {
-  const button = page.locator("flow-agent-panel").getByRole("button", { name: "Image generation default model" });
-  if (!(await button.isVisible().catch(() => false))) return;
-  await button.click({ timeout: 5000 }).catch(() => {});
-  const items = page.getByRole("menuitem");
-  if (!(await items.first().isVisible().catch(() => false))) await items.first().waitFor({ state: "visible", timeout: 4000 }).catch(() => {});
-  const names = (await items.allInnerTexts().catch(() => [] as string[])).map((t) => t.replace(/\s+/g, " ").trim());
-  const index = newestNanoBanana(names);
-  const shown = (await button.innerText().catch(() => "")).replace(/\s+/g, " ");
-  if (index >= 0 && !shown.includes(names[index])) await items.nth(index).click({ timeout: 4000 }).catch(() => {});
-  else await page.keyboard.press("Escape");
+  const group = page.locator("flow-agent-panel").getByRole("radiogroup", { name: "Model" });
+  const radios = group.getByRole("radio");
+  if (!(await radios.first().isVisible().catch(() => false))) return;
+  // The radios are bare <input>s named by their <label>: no aria-label, no text of their own, so reading attributes gave
+  // empty names and the agent silently stayed on its old model (found 2026-12-08 when Nano Banana 3 arrived). The
+  // accessibility snapshot carries the computed names, in the same order as the radios.
+  const names = [...(await group.ariaSnapshot()).matchAll(/- radio "((?:[^"\\]|\\.)*)"/g)].map((m) => m[1].replace(/\s+/g, " ").trim());
+  const index = names.length === (await radios.count()) ? newestNanoBanana(names) : -1;
+  if (index < 0 || (await radios.nth(index).isChecked().catch(() => true))) return;
+  // A click on the <input> itself times out (its label takes the pointer); the label's own text is what a person clicks.
+  await group.getByText(names[index], { exact: true }).first().click({ timeout: 4000 }).catch(() => radios.nth(index).click({ timeout: 2000, force: true }).catch(() => {}));
   await pause(page, 400);
-  await clearBackdrops(page);
 }
 
-// The agent settings panel replaces the composer, hiding the Agent button; Back closes it without saving.
+// The agent settings panel replaces the composer, hiding the Agent button. Back leaves it; since 2026-11-21 the defaults
+// sit one level deeper ("Image defaults"), so it can take two Backs. Changes there save as they are made.
+// Since 2026-11-24 an agent conversation stays open as a panel docked on the right (`flow-agent-panel`, header with
+// "Open session history", "Agent settings", "Close"). While it shows, the page's own prompt box, Settings trigger and
+// Flow Agent switch are gone, so every job that needs the plain composer closes it first. Closing it ends nothing.
+async function closeAgentPanel(page: Page): Promise<void> {
+  const close = page.locator("flow-agent-panel .agent-panel-header").getByRole("button", { name: "Close", exact: true });
+  if (await close.isVisible().catch(() => false)) {
+    await close.click({ timeout: 5000 }).catch(() => {});
+    await pause(page, 1000);
+  }
+}
+
 async function closeAgentSettings(page: Page): Promise<void> {
   const back = page.locator("flow-agent-panel").getByRole("button", { name: "Back", exact: true });
-  if (await back.isVisible().catch(() => false)) {
+  for (let i = 0; i < 3 && (await back.isVisible().catch(() => false)); i++) {
     await clearBackdrops(page);
     await back.click({ timeout: 5000 }).catch(() => {});
     await pause(page, 800);
@@ -110,6 +167,7 @@ const settingsTrigger = (page: Page) => page.getByRole("button", { name: UI_NAME
 // Video tiles at rest expose neither, and their signed thumbnail URL is re-signed over time - using it as a handle
 // made old tiles look new. Titles are stable, so an id-less tile is identified by its title instead.
 const TILE_ID_JS = `(tile) => {
+  if (tile.querySelector("flow-collection-tile")) return undefined;
   const media = tile.querySelector("img[data-media-id], video[data-media-id], img[src], video[src]");
   const id = media && (media.getAttribute("data-media-id") || media.getAttribute("src")?.match(/[0-9a-f]{8}-[0-9a-f-]{27}/)?.[0]);
   if (id) return id;
@@ -162,12 +220,25 @@ export async function newErrorTiles(page: Page, known: Iterable<string>): Promis
   }, [[...known], TILE_ID_JS] as [string[], string]);
 }
 
+// Flow says WHY on the tile (".error-message-text"): a busy server, or a policy refusal such as "This prompt might
+// violate our policies about generating prominent people". The second never succeeds on retry, so it must not be
+// retried and the user must see Flow's own words, not a generic "failed".
+async function errorReason(page: Page): Promise<string> {
+  return page
+    .locator("flow-grid-tile-container flow-error-tile")
+    .first()
+    .evaluate((el) => ((el.querySelector(".error-message-text") as HTMLElement | null)?.innerText || (el as HTMLElement).innerText).replace(/\s+/g, " ").trim())
+    .catch(() => "");
+}
+// "This result was blocked because it may include a minor in an unsafe context" (2026-12-15) is a refusal too.
+const POLICY = /polic|violat|prominent|safety|unsafe|blocked|not allowed|guideline|порушувати наші правила/i;
+
 // Flow's Retry replaces the failed tile with a fresh render of the same prompt and settings, free of charge.
 // Tiles produced by Agent mode only offer Delete, so the button may not be there at all.
 async function retryErrorTile(page: Page, tile: Locator): Promise<boolean> {
   await hoverTile(page, tile);
   const retry = tile.getByRole("button", { name: "Retry" });
-  if (!(await retry.isVisible({ timeout: 2000 }).catch(() => false))) return false;
+  if (!(await retry.waitFor({ state: "visible", timeout: 2000 }).then(() => true, () => false))) return false;
   await retry.click({ timeout: 10_000 });
   await pause(page, 1500);
   await scrollToTop(page);
@@ -288,6 +359,13 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
     const errors = progress.length ? 0 : await newErrorTiles(page, before);
     if (!errors) continue;
     failures += errors;
+    const reason = await errorReason(page);
+    if (POLICY.test(reason)) {
+      const hint = /prominent|public figure|celebrit/i.test(reason)
+        ? " Flow thinks a face in this scene looks like a real, well-known person, usually one from an uploaded photo or a character made from one. Retrying will not change that: use a character drawn from a description (flow_character with `describe`) instead."
+        : " Retrying the same prompt will not change that.";
+      throw new Error(`Flow refused this generation on policy grounds: "${reason}" Nothing was charged.${hint}`);
+    }
     if (retriesLeft > 0) {
       retriesLeft--;
       if (job) job.progress = "Flow failed, retrying";
@@ -295,7 +373,7 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
       if (retried) continue;
     }
     if (fresh.length) return fresh;
-    throw new Error(`Flow failed this generation ${failures} time(s) ("Sorry, this image/video failed to generate"). Nothing was charged. Try again later or reword the prompt.`);
+    throw new Error(`Flow failed this generation ${failures} time(s) ("${reason || "Sorry, this image/video failed to generate"}"). Nothing was charged. Try again later or reword the prompt.`);
   }
   throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Flow to finish.`);
 }
@@ -308,6 +386,45 @@ async function openSettings(page: Page): Promise<void> {
     await probe.waitFor({ state: "visible", timeout: 3000 }).catch(() => {});
   }
   if (!(await probe.isVisible().catch(() => false))) throw new Error("Could not open Flow's generation settings popover.");
+}
+
+async function pickRadio(page: Page, name: string | RegExp): Promise<void> {
+  // The Escape that closes the model menu when no model change is needed can close the whole settings popover with
+  // it (a brand-new project already on the newest Nano Banana: "Flow has no "x2" option"), so reopen it first.
+  // Any radio showing means the popover is open; the lookup itself (English or Ukrainian names) is in flow-ui.
+  if (!(await page.getByRole("radio").first().isVisible().catch(() => false))) await openSettings(page).catch(() => undefined);
+  await uiPickRadio(page, name);
+}
+
+// Image aspect ratios moved into a menu (mapped 2026-12-06): the composer's image settings and the agent's "Image defaults"
+// both show a button "Aspect ratio: 16:9" that opens a menu of menuitemradio items named "<ratio> <name>" ("16:9
+// Widescreen", "1:8 Skyscraper"); picking one closes only the menu. Video mode still has radios "16:9" / "9:16".
+export const IMAGE_ASPECTS = ["21:9", "16:9", "4:3", "3:2", "5:4", "4:1", "8:1", "9:16", "3:4", "2:3", "4:5", "1:4", "1:8", "1:1"] as const;
+// Every image model makes these. The other nine come from Nano Banana 3 and 2.1 only: on Pro or 2 Lite, picking one
+// switches the model to 2.1 (and on 2.1 the model menu then disappears).
+export const CLASSIC_ASPECTS = ["16:9", "9:16", "4:3", "3:4", "1:1"];
+
+async function pickAspect(page: Page, ratio: string, scope?: Locator): Promise<void> {
+  const where = scope ?? page;
+  const button = where.getByRole("button", { name: /^Aspect ratio:/ }).first();
+  // The model menu's Escape can close the whole settings popover; open it again before deciding there is no menu.
+  if (!scope && !(await button.isVisible().catch(() => false))) await openSettings(page).catch(() => undefined);
+  if (!(await button.isVisible().catch(() => false))) {
+    if (scope) throw new Error(`Flow's agent settings show no aspect ratio control (wanted ${ratio}).`);
+    return pickRadio(page, ratio);
+  }
+  const current = () => button.getAttribute("aria-label").then((l) => (l ?? "").replace(/^Aspect ratio:\s*/, "").trim());
+  if ((await current()) === ratio) return;
+  await button.click();
+  const item = page.getByRole("menuitemradio", { name: new RegExp(`^${ratio.replace(":", "\\:")}(\\s|$)`) }).first();
+  if (!(await item.waitFor({ state: "visible", timeout: 4000 }).then(() => true, () => false))) {
+    const offered = await page.getByRole("menuitemradio").allInnerTexts().catch(() => []);
+    await page.keyboard.press("Escape");
+    throw new Error(`Flow has no ${ratio} aspect ratio here. It offered: ${offered.map((t) => t.replace(/\s+/g, " ").trim()).join(", ")}`);
+  }
+  await item.click();
+  await pause(page, 500);
+  if ((await current()) !== ratio) throw new Error(`Flow did not switch the aspect ratio to ${ratio} (it shows ${await current()}).`);
 }
 
 // Image jobs use the newest Nano Banana unless another model is named (the user's call, 2026-10-13: "should always
@@ -332,6 +449,13 @@ export function newestNanoBanana(names: string[]): number {
 async function pickModel(page: Page, model: string): Promise<void> {
   const button = page.getByRole("button", { name: UI_NAMES.selectModel });
   const latest = model === LATEST_IMAGE_MODEL;
+  // The nine image ratios added in December (21:9, 3:2, 5:4, 4:1, 8:1, 2:3, 4:5, 1:4, 1:8): on 2.1 picking one removes
+  // the model menu, and Pro or 2 Lite switch to 2.1 (mapped 2026-12-06). Nano Banana 3 keeps its menu with all 14.
+  if (!(await button.isVisible().catch(() => false))) {
+    const shown = (await settingsTrigger(page).innerText().catch(() => "")).replace(/\s+/g, " ");
+    if (latest || shown.toLowerCase().includes(model.toLowerCase())) return;
+    throw new Error(`Flow offers no model choice with this aspect ratio (it uses ${shown.match(/Nano Banana [\w.]+/)?.[0] ?? "a fixed model"}), so "${model}" cannot be used.`);
+  }
   if (!latest && (await button.innerText()).toLowerCase().includes(model.toLowerCase())) return;
   await button.click();
   const items = page.getByRole("menuitem");
@@ -350,25 +474,61 @@ async function pickModel(page: Page, model: string): Promise<void> {
   await pause(page, 700);
 }
 
+// Omni 1.1 Flash (gone from Flow on 2026-12-05) had 4s/6s/8s/10s radios. Omni 1.2 Flash has a "Length" slider: an
+// <input type=range> 0..12 that reads "Length 3 Sec" .. "Length 15 Sec" in the popover. The slider's own value is not
+// in seconds, so it is moved by keys from its first step and the popover's own "<N> Sec" text is checked.
+async function pickDuration(page: Page, seconds: number): Promise<void> {
+  const slider = page.getByRole("slider", { name: "Length" });
+  if (!(await slider.isVisible().catch(() => false))) return pickRadio(page, `${seconds}s`);
+  const pane = page.locator(".cdk-overlay-pane:has(.credit-cost-label)").last();
+  const shown = async () => Number(/Length\s*(\d+)\s*Sec/i.exec(await pane.innerText().catch(() => ""))?.[1] ?? NaN);
+  await slider.focus();
+  await page.keyboard.press("Home");
+  await pause(page, 300);
+  const min = await shown();
+  const steps = Number(await slider.getAttribute("max")) - Number(await slider.getAttribute("min"));
+  if (Number.isNaN(min) || seconds < min || seconds > min + steps) {
+    throw new Error(`This model's clips run ${Number.isNaN(min) ? "a different range" : `${min} to ${min + steps} s`}; ${seconds} s is not one of them.`);
+  }
+  for (let i = 0; i < seconds - min; i++) await page.keyboard.press("ArrowRight");
+  await pause(page, 500);
+  if ((await shown()) !== seconds) throw new Error(`Flow's length slider did not land on ${seconds} s (it shows ${await shown()} s).`);
+}
+
 // Applies the scene settings and returns the credit cost Flow quotes for them.
+// One Escape does not always shut the settings popover (2026-10-30: it stayed open after a run and its credit label
+// swallowed the next click on the prompt box, so flow_character timed out). Check it is gone, and try again.
+async function closeSettings(page: Page): Promise<void> {
+  const popover = page.locator(".cdk-overlay-pane:has(.credit-cost-label)");
+  for (let i = 0; i < 3; i++) {
+    if (!(await popover.count())) return;
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+    await page.keyboard.press("Escape");
+    await pause(page, 400);
+  }
+  if (await popover.count()) await page.getByRole("button", { name: "Settings trigger" }).click({ timeout: 5000 }).catch(() => undefined);
+}
+
 async function applySettings(page: Page, job: Job): Promise<number> {
   const s = job.params;
   const framesMode = Boolean(s.first_frame || s.last_frame);
   await openSettings(page);
   await pickRadio(page, s.type === "image" ? "Image" : "Video");
   if (s.type === "video") await pickRadio(page, framesMode ? "Frames" : "Ingredients");
-  if (s.aspect_ratio) await pickRadio(page, s.aspect_ratio);
+  // Model before shape: on Nano Banana 2.1 a new shape (21:9 ...) hides the model menu, which would leave a job on 2.1
+  // when the newest (Nano Banana 3 since 2026-12-08) keeps every shape and its menu.
   const model = s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? LATEST_IMAGE_MODEL : s.model;
   if (model) await pickModel(page, model);
-  if (s.type === "video" && s.resolution) await pickRadio(page, new RegExp(`^${s.resolution}(?:\s|$)`));
-  if (s.type === "video" && s.duration) await pickRadio(page, `${s.duration}s`);
+  if (s.aspect_ratio) await pickAspect(page, s.aspect_ratio);
+  if (s.type === "video" && s.resolution) await pickRadio(page, new RegExp(`^${s.resolution}(?:\\s|$)`));
+  if (s.type === "video" && s.duration) await pickDuration(page, s.duration);
   await pickRadio(page, `x${s.variants ?? 1}`);
   await pause(page, 600);
   if (s.type === "video" && s.resolution) await verifyResolution(page, s.resolution);
-  const costText = await page.getByRole("link", { name: UI_NAMES.creditQuote }).innerText();
+  // The quote is "<N> credits". Low balances add an "Add AI credits" banner link that the old /credits?$/ also matched.
+  const costText = await page.getByRole("link", { name: /^(?:\d[\d,]*\s+credits?|стільки кредитів:\s*\d+)$/i }).first().innerText();
   const cost = Number(costText.match(/\d+/)?.[0] ?? NaN);
-  await page.keyboard.press("Escape");
-  await pause(page, 400);
+  await closeSettings(page);
   if (Number.isNaN(cost)) throw new Error(`Could not read the credit cost from Flow ("${costText}").`);
   return cost;
 }
@@ -388,22 +548,161 @@ async function waitForUpload(page: Page, name: string, timeoutMs: number): Promi
   await pause(page, 1000);
 }
 
-// Uploads under a unique filename so the asset can be picked unambiguously afterwards.
-// "asset:<name>" refers to something already in the Flow project (image, video, character) and skips the upload.
-async function uploadAsset(page: Page, job: Job, file: string, label: string): Promise<string> {
-  if (file.startsWith(ASSET_PREFIX)) return file.slice(ASSET_PREFIX.length).trim();
+// Copies a file the caller named into our staging folder. On a Mac, Desktop, Documents and Downloads are protected
+// per app, and the process Claude Desktop starts may not read them (2026-12-06: a reference under ~/Desktop failed an
+// agent batch with "EPERM ... copyfile"). copyfile also copies extended attributes, so a plain read is tried before
+// giving up, and the error then says what to do instead of quoting the system call.
+export function stageCopy(file: string, dest: string): void {
+  try {
+    copyFileSync(file, dest);
+    return;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw e;
+    try {
+      writeFileSync(dest, readFileSync(file));
+      return;
+    } catch {
+      throw new Error(
+        `The system will not let flow-mcp read ${file} (${code}). On a Mac, Desktop, Documents and Downloads are ` +
+          `protected for each app: copy the file to a folder outside them (for example ${join(homedir(), "flow-mcp-out")}) and pass that path.`,
+      );
+    }
+  }
+}
+
+// ---- Uploads, once per project ---------------------------------------------------------------------------------------
+// Every job used to upload its frames and references again as fm-<job id>-<label>, so one approved still sat in the
+// project five or six times (2026-12-15, the user: "if the file is already there it should not be uploaded again").
+// An upload is now named after its CONTENT, fm-<first 12 hex of sha256>.<ext>, so the same bytes always get the same
+// title, and HOME/uploads.json remembers which titles each project already holds. A remembered or visible title is
+// attached straight away; if Flow no longer lists it (deleted), the file is uploaded again. Agent references keep a
+// readable label after the hash (fm-<hash>-<label>), because the agent reads those names.
+const UPLOADS_FILE = join(HOME_DIR, "uploads.json");
+type UploadBook = Record<string, Record<string, string>>;
+
+function readUploadBook(): UploadBook {
+  try {
+    return JSON.parse(readFileSync(UPLOADS_FILE, "utf8")) as UploadBook;
+  } catch {
+    return {};
+  }
+}
+
+function noteUpload(project: string, key: string, title: string | undefined): void {
+  const book = readUploadBook();
+  const entries = (book[project] ??= {});
+  if (title) entries[key] = title;
+  else delete entries[key];
+  mkdirSync(HOME_DIR, { recursive: true });
+  writeFileSync(UPLOADS_FILE, JSON.stringify(book, null, 2));
+}
+
+const projectOf = (page: Page) => page.url().match(/\/project\/([0-9a-f-]{36})/)?.[1] ?? "unknown";
+
+// The title an upload of this file gets: the same bytes give the same title wherever the file lives (a reference
+// copied off the Desktop, a last frame extracted again from the same clip).
+export function uploadTitle(file: string, label?: string): { key: string; title: string } {
+  const hash = createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 12);
+  const tag = label ? `-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24)}` : "";
+  return { key: hash + tag, title: `fm-${hash}${tag}${extname(file).toLowerCase()}` };
+}
+
+// Whether a finished upload with this title is in the part of the grid that is rendered.
+async function titleShowing(page: Page, title: string): Promise<boolean> {
+  return page
+    .evaluate((t) => [...document.querySelectorAll("flow-grid-tile-container")].some((e) => e.getAttribute("aria-label") === t && !!e.querySelector("[data-media-id]")), title)
+    .catch(() => false);
+}
+
+interface Staged {
+  title: string;
+  key: string;
+  project: string;
+  path: string;
+  // The project is believed to hold it already (remembered, or seen in the grid).
+  known: boolean;
+}
+
+// Copies the file into staging under its content title and decides whether the project already has it. Hashing the
+// staged copy, not the original, keeps the Desktop workaround in stageCopy.
+async function stageUpload(page: Page, file: string, label?: string): Promise<Staged> {
   if (!existsSync(file)) throw new Error(`File not found: ${file}`);
-  const name = `fm-${job.id}-${label}${extname(file).toLowerCase()}`;
-  const staged = join(mkdtempSync(join(tmpdir(), "flow-mcp-")), name);
-  copyFileSync(file, staged);
+  const dir = mkdtempSync(join(tmpdir(), "flow-mcp-"));
+  const first = join(dir, `staged${extname(file).toLowerCase()}`);
+  stageCopy(file, first);
+  const { key, title } = uploadTitle(first, label);
+  const path = join(dir, title);
+  renameSync(first, path);
+  const project = projectOf(page);
+  const known = !!readUploadBook()[project]?.[key] || (await titleShowing(page, title));
+  return { title, key, project, path, known };
+}
+
+// Uploads a staged file (Flow names the asset after the file) and waits until Flow has processed it.
+async function uploadStaged(page: Page, s: Staged): Promise<string> {
   await scrollToTop(page);
   await page.getByRole("button", { name: UI_NAMES.addMediaMenu }).click();
   const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
   await page.getByRole("menuitem", { name: UI_NAMES.upload }).click();
-  await (await chooser).setFiles(staged);
-  await waitForUpload(page, name, 90_000);
-  return name;
+  await (await chooser).setFiles(s.path);
+  await waitForUpload(page, s.title, 90_000);
+  noteUpload(s.project, s.key, s.title);
+  return s.title;
 }
+
+const noteReuse = (job: Job | undefined, title: string) => {
+  if (job) job.note = [job.note, `reused ${title} already in the project`].filter(Boolean).join(" · ");
+};
+
+// Attaches a local file (or "asset:<title>") through a picker opener (Start, End, Add ingredients). A file the
+// project already holds is attached without uploading; if Flow does not list it any more, it is uploaded again.
+async function attachFile(page: Page, job: Job | undefined, file: string, opener: Locator): Promise<string> {
+  if (file.startsWith(ASSET_PREFIX)) {
+    const name = file.slice(ASSET_PREFIX.length).trim();
+    await attachAsset(page, opener, name);
+    return name;
+  }
+  const staged = await stageUpload(page, file);
+  if (staged.known) {
+    const attached = await attachAsset(page, opener, staged.title).then(
+      () => true,
+      () => false,
+    );
+    if (attached) {
+      noteReuse(job, staged.title);
+      return staged.title;
+    }
+    // Not in Flow's list any more (deleted, or out of reach): close the picker and upload it again.
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await clearBackdrops(page);
+    noteUpload(staged.project, staged.key, undefined);
+  }
+  await uploadStaged(page, staged);
+  await attachAsset(page, opener, staged.title);
+  return staged.title;
+}
+
+// Makes sure a local file is in the project and returns its title, without attaching it (agent references, which the
+// agent composer attaches later). A remembered title that is not in sight is looked for down the grid first.
+async function ensureUploaded(page: Page, job: Job | undefined, file: string, label?: string): Promise<string> {
+  if (file.startsWith(ASSET_PREFIX)) return file.slice(ASSET_PREFIX.length).trim();
+  const staged = await stageUpload(page, file, label);
+  if (staged.known) {
+    const there =
+      (await titleShowing(page, staged.title)) || (await scanGrid(page, (assets) => assets.some((a) => a.name === staged.title))).some((a) => a.name === staged.title);
+    await scrollToTop(page);
+    if (there) {
+      noteReuse(job, staged.title);
+      return staged.title;
+    }
+    noteUpload(staged.project, staged.key, undefined);
+  }
+  return uploadStaged(page, staged);
+}
+
+// For scripts/test-uploads.mjs, which drives these against a stand-in of Flow's upload menu and picker.
+export const uploadInternals = { attachFile, ensureUploaded, UPLOADS_FILE };
 
 const escapeRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -460,8 +759,13 @@ export async function attachAsset(page: Page, opener: Locator, assetName: string
   await completeAssetSelection(page, list, option);
 }
 
+// The composer's prompt box. A Tool opened beside the grid keeps its own "Tool Builder" box alive in the page
+// (flow-applet-keep-alive, seen 2026-12-06), so a bare ".ProseMirror" can match two boxes; the composer is the one
+// inside the project page.
+const composerBox = (page: Page) => page.locator("flow-project-page flow-prompt-box .ProseMirror").first();
+
 async function typePrompt(page: Page, prompt: string): Promise<void> {
-  const box = page.locator(".ProseMirror");
+  const box = composerBox(page);
   await box.click();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.press("Delete");
@@ -612,27 +916,371 @@ function unpackTakes(zip: string, targetStem: string): string[] {
   return out;
 }
 
+// ---- Collections: the whole batch in ONE download (mapped live 2026-11-07, the user's idea) ----------------------
+// Left menu "Library" -> `Create collection` adds an entry to list "Collections" with a textbox "Rename item".
+// Cmd+click (Ctrl elsewhere - not checked on a PC) selects grid tiles (an inner ".selected"); dragging one of them
+// with the key still held drops the whole selection on a collection entry. That MOVES the images out of All media
+// into the collection, which also shows in the grid as a <flow-collection-tile>. In the collection's own view
+// (/project/<id>/collection/<uuid>) the top bar's `More options` has `Download collection`: one ZIP of the originals,
+// each named "<title with _>_<first 8 characters of its media id>.jpg". 1 image came down in 1.2 s.
+const SELECT_KEY = process.platform === "darwin" ? "Meta" : "Control";
+
+export class CollectionError extends Error {}
+
+const collectionEntry = (page: Page, name: string) =>
+  page.getByRole("list", { name: "Collections" }).getByRole("button", { name, exact: true });
+
+async function ensureCollection(page: Page, name: string): Promise<Locator> {
+  const entry = collectionEntry(page, name);
+  if (await entry.isVisible().catch(() => false)) return entry;
+  if (await entry.count().catch(() => 0)) {
+    // It exists but the Library section is folded away.
+    await page.getByRole("button", { name: "Toggle library" }).click({ timeout: 4000 }).catch(() => {});
+    await leaveSideMenu(page);
+    await pause(page, 600);
+    if (await entry.isVisible().catch(() => false)) return entry;
+  }
+  const create = page.getByRole("button", { name: "Create collection" });
+  if (!(await create.isVisible().catch(() => false)))
+    throw new CollectionError('Flow\'s left-hand menu shows no "Create collection" button, so the images could not be gathered into one download.');
+  await create.click({ timeout: 5000 });
+  const box = page.getByRole("textbox", { name: "Rename item" }).first();
+  await box.waitFor({ state: "visible", timeout: 8000 }).catch(() => {
+    throw new CollectionError("Flow made a collection but offered no name box for it.");
+  });
+  await box.fill(name);
+  await box.press("Enter");
+  await leaveSideMenu(page);
+  await pause(page, 1000);
+  if (!(await entry.isVisible().catch(() => false))) throw new CollectionError(`The new collection "${name}" does not show in Flow's left-hand menu.`);
+  return entry;
+}
+
+const isSelected = (tile: Locator) => tile.locator(".selected").count().then((n) => n > 0, () => false);
+
+async function selectClick(page: Page, tile: Locator): Promise<void> {
+  await tile.scrollIntoViewIfNeeded().catch(() => {});
+  const box = await tile.boundingBox();
+  if (!box) return;
+  // Upper middle of the tile: clear of the hover buttons in the corners and the title along the bottom.
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.4);
+  await pause(page, 120);
+  await page.keyboard.down(SELECT_KEY);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.keyboard.up(SELECT_KEY);
+  await pause(page, 220);
+}
+
+// Selects exactly these tiles (anything selected before is let go first) and returns the last one selected, which is
+// on screen and becomes the drag handle.
+async function selectTiles(page: Page, ids: string[]): Promise<string | undefined> {
+  for (const tile of await page.locator("flow-grid-tile-container:has(.selected)").all()) {
+    const id = await tile.evaluate((t, js) => (eval(js) as (t: Element) => string | undefined)(t), TILE_ID_JS).catch(() => undefined);
+    if (!id || !ids.includes(id)) await selectClick(page, tile);
+  }
+  await scrollToTop(page);
+  const left = new Set(ids);
+  let last: string | undefined;
+  for (let step = 0; step < 200 && left.size; step++) {
+    for (const id of [...left]) {
+      const tile = mediaTile(page, id);
+      if (!(await tile.count())) continue;
+      if (!(await isSelected(tile))) await selectClick(page, tile);
+      if (await isSelected(tile)) {
+        left.delete(id);
+        last = id;
+      }
+    }
+    if (!left.size) break;
+    const moved = await page.evaluate(() => {
+      const el = document.querySelector(".page-container");
+      if (!el) return false;
+      const before = el.scrollTop;
+      el.scrollTop = before + el.clientHeight * 0.8;
+      return el.scrollTop > before;
+    });
+    if (!moved) break;
+    await pause(page, 700);
+  }
+  // The handle has to be on screen for the drag.
+  if (last) await mediaTile(page, last).scrollIntoViewIfNeeded().catch(() => {});
+  return last;
+}
+
+async function dragSelectionTo(page: Page, handle: string, entry: Locator): Promise<void> {
+  const tile = await mediaTile(page, handle).boundingBox();
+  const target = await entry.boundingBox();
+  if (!tile || !target) throw new CollectionError("The images or the collection were not on screen for the drag.");
+  const x = tile.x + tile.width / 2;
+  const y = tile.y + tile.height * 0.4;
+  await page.mouse.move(x, y);
+  await page.keyboard.down(SELECT_KEY);
+  await page.mouse.down();
+  await page.mouse.move(x + 8, y + 8, { steps: 4 });
+  await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 20 });
+  await pause(page, 500);
+  await page.mouse.up();
+  await page.keyboard.up(SELECT_KEY);
+  await pause(page, 1500);
+}
+
+// Media ids inside the open collection view (small, but walked like the grid in case it is long).
+async function idsInView(page: Page): Promise<Set<string>> {
+  const ids = new Set<string>();
+  await scrollToTop(page);
+  for (let step = 0; step < 100; step++) {
+    for (const id of await mediaIds(page)) ids.add(id);
+    const moved = await page.evaluate(() => {
+      const el = document.querySelector(".page-container");
+      if (!el) return false;
+      const before = el.scrollTop;
+      el.scrollTop = before + el.clientHeight * 0.8;
+      return el.scrollTop > before;
+    });
+    if (!moved) break;
+    await pause(page, 600);
+  }
+  return ids;
+}
+
+async function openCollection(page: Page, name: string): Promise<void> {
+  await ensureProjectGrid(page);
+  const entry = await ensureCollection(page, name);
+  await entry.click({ timeout: 5000 });
+  await leaveSideMenu(page);
+  await page.waitForURL(/\/collection\//, { timeout: 15_000 }).catch(() => {
+    throw new CollectionError(`Flow did not open the collection "${name}".`);
+  });
+  await pause(page, 2500);
+}
+
+// In the collection's own view: top bar More options -> Download collection -> one ZIP.
+async function downloadOpenCollection(page: Page, timeoutMs: number): Promise<string> {
+  await useOwnDownloadDir(page);
+  await page.mouse.move(2, 2); // no tile toolbar may be showing: tiles have their own "More options"
+  // Flow hides its top bar once the grid is scrolled, and counting the collection scrolls it.
+  await scrollToTop(page);
+  await pause(page, 600);
+  const before = downloadsNow();
+  // The top bar's own button lives in <flow-more-options-menu>; every tile in the collection also carries a hidden
+  // "More options", and .first() picked one of those once the collection held 20 (click timed out).
+  await page.locator("flow-more-options-menu").getByRole("button", { name: "More options", exact: true }).first().click({ timeout: 8000 });
+  const item = page.getByRole("menuitem", { name: "Download collection" });
+  if (!(await item.waitFor({ state: "visible", timeout: 6000 }).then(() => true, () => false))) {
+    await page.keyboard.press("Escape").catch(() => {});
+    throw new CollectionError('The collection\'s menu has no "Download collection".');
+  }
+  await item.click();
+  const zip = await waitForDownloadedFile(page, before, timeoutMs).catch(() => {
+    throw new CollectionError("Flow was asked for the collection's ZIP but no file arrived.");
+  });
+  if (extensionOf(zip) !== ".zip") throw new CollectionError(`Flow's collection download was not a ZIP (${extensionOf(zip)}).`);
+  return zip;
+}
+
+// Unpacks a collection ZIP. With `wanted`, each image is saved as its stem (matched by the media id in its name);
+// without, every image keeps its own name. Returns the saved files and the ids that were not in the ZIP.
+function unpackCollection(zip: string, dir: string, wanted?: { id: string; stem: string }[]): { files: string[]; saved: Map<string, string> } {
+  const work = mkdtempSync(join(tmpdir(), "flow-collection-"));
+  try {
+    const entries = extractZip(zip, work);
+    const files: string[] = [];
+    const saved = new Map<string, string>();
+    if (!wanted) {
+      mkdirSync(dir, { recursive: true });
+      for (const p of entries) {
+        const dest = join(dir, basename(p, extname(p)).replace(/[^\w.-]+/g, "_") + extensionOf(p));
+        copyFileSync(p, dest);
+        files.push(dest);
+      }
+      return { files, saved };
+    }
+    const byId = new Map<string, string>();
+    for (const p of entries) {
+      const tag = basename(p, extname(p)).match(/_([0-9a-f]{8})$/)?.[1];
+      if (tag) byId.set(tag, p);
+    }
+    for (const w of wanted) {
+      const p = byId.get(w.id.slice(0, 8));
+      if (!p) continue;
+      const dest = `${w.stem}${extensionOf(p)}`;
+      copyFileSync(p, dest);
+      files.push(dest);
+      saved.set(w.id, dest);
+    }
+    return { files, saved };
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+    rmSync(zip, { force: true });
+  }
+}
+
+// Moves these grid images into the collection `name` and fetches them all in one ZIP, each saved as its stem.
+// Never falls back to another way of downloading (the user's rule: a failed step stops and says so): it throws a
+// CollectionError naming where the images are.
+export async function collectAndDownload(page: Page, job: Job | undefined, name: string, wanted: { id: string; stem: string }[]): Promise<Map<string, string>> {
+  try {
+    return await collectAndDownloadOnce(page, job, name, wanted);
+  } catch (err) {
+    // Any failure in here (a Playwright timeout included) is a download problem, never a reason to generate again.
+    if (err instanceof CollectionError) throw err;
+    await ensureProjectGrid(page).catch(() => {});
+    throw new CollectionError(`Gathering the images into the collection "${name}" stopped: ${(err as Error).message.split("\n")[0]}`);
+  }
+}
+
+async function collectAndDownloadOnce(page: Page, job: Job | undefined, name: string, wanted: { id: string; stem: string }[]): Promise<Map<string, string>> {
+  const ids = wanted.map((w) => w.id);
+  let inside = new Set<string>();
+  // A collection made earlier in this batch may already hold some of them (they are no longer in All media then).
+  await ensureProjectGrid(page);
+  if (await collectionEntry(page, name).count().catch(() => 0)) {
+    await openCollection(page, name);
+    inside = await idsInView(page);
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const todo = ids.filter((id) => !inside.has(id));
+    if (!todo.length) break;
+    await ensureProjectGrid(page);
+    const entry = await ensureCollection(page, name);
+    if (job) step(job, `selecting ${todo.length} image(s) for the collection`);
+    const handle = await selectTiles(page, todo);
+    if (!handle) throw new CollectionError(`None of the ${todo.length} image(s) could be selected in Flow's grid.`);
+    if (job) step(job, `moving ${todo.length} image(s) into the collection "${name}"`);
+    await dragSelectionTo(page, handle, entry);
+    await openCollection(page, name);
+    // the collection page lists images moved in during this visit only after a fresh load (same cause as the ZIP)
+    await page.goto(inEnglish(page.url()), { waitUntil: "domcontentloaded" });
+    await page.locator("flow-grid-tile-container").first().waitFor({ state: "visible", timeout: 20_000 }).catch(() => {});
+    await pause(page, 2000);
+    inside = await idsInView(page);
+  }
+  if (!page.url().includes("/collection/")) {
+    await openCollection(page, name);
+    inside = await idsInView(page);
+  }
+  const notMoved = ids.filter((id) => !inside.has(id));
+  if (notMoved.length) {
+    await ensureProjectGrid(page).catch(() => {});
+    throw new CollectionError(
+      `${notMoved.length} of ${ids.length} image(s) would not go into the collection "${name}"; they are still in All media. ` +
+        `Nothing was downloaded one by one instead.`,
+    );
+  }
+  // Flow builds the ZIP in the page from the images it has loaded, and one that has only just arrived can be left out
+  // (2026-11-07: 1 of 2 missing, both there on the next try). So the ZIP is checked against the list and the
+  // collection downloaded again for whatever is missing.
+  // Which image becomes which file, written down first: if the download stops, downloadCollection can still name
+  // every file after its scene instead of Flow's title.
+  writeManifest(name, wanted);
+  const saved = new Map<string, string>();
+  let pending = wanted;
+  const here = page.url();
+  for (let attempt = 0; attempt < 4 && pending.length; attempt++) {
+    // The collection page only lists images moved in during this visit once it is loaded afresh: without a reload
+    // its ZIP held 8 of 20 three times running; after one, all 20.
+    if (attempt) await pause(page, attempt * 5000);
+    await page.goto(inEnglish(here), { waitUntil: "domcontentloaded" });
+    await page.locator("flow-grid-tile-container").first().waitFor({ state: "visible", timeout: 20_000 }).catch(() => {});
+    await pause(page, 2500);
+    if (job) step(job, `downloading the collection "${name}" as one ZIP${attempt ? ` (again, for ${pending.length} missing)` : ""}`);
+    const zip = await downloadOpenCollection(page, 60_000 + ids.length * 3000);
+    for (const [id, file] of unpackCollection(zip, "", pending).saved) saved.set(id, file);
+    pending = pending.filter((w) => !saved.has(w.id));
+  }
+  await ensureProjectGrid(page).catch(() => {});
+  if (pending.length)
+    throw new CollectionError(`The collection "${name}" downloaded 4 times, but ${pending.length} of ${ids.length} image(s) were never in its ZIP.`);
+  return saved;
+}
+
+const MANIFESTS = join(HOME_DIR, "collections");
+const manifestFile = (name: string) => join(MANIFESTS, `${name.replace(/[^\w.-]+/g, "_")}.json`);
+
+function writeManifest(name: string, wanted: { id: string; stem: string }[]): void {
+  mkdirSync(MANIFESTS, { recursive: true });
+  const old = existsSync(manifestFile(name)) ? (JSON.parse(readFileSync(manifestFile(name), "utf8")) as { id: string; stem: string }[]) : [];
+  const merged = [...old.filter((o) => !wanted.some((w) => w.id === o.id)), ...wanted];
+  writeFileSync(manifestFile(name), JSON.stringify(merged, null, 1));
+}
+
+// The whole collection in one ZIP. A collection made by an image batch is saved under the batch's scene names (its
+// manifest says which image is which scene) in the batch's own folder; any other collection keeps Flow's titles in
+// `dir`.
+export async function downloadCollection(name: string, dir: string): Promise<string[]> {
+  const state = await getFlowState();
+  if (!state.signedIn || !state.inProject) throw new Error(state.hint);
+  const page = await getFlowPage();
+  await openCollection(page, name);
+  await page.goto(inEnglish(page.url()), { waitUntil: "domcontentloaded" });
+  await pause(page, 3000);
+  const zip = await downloadOpenCollection(page, 300_000);
+  const manifest = existsSync(manifestFile(name)) ? (JSON.parse(readFileSync(manifestFile(name), "utf8")) as { id: string; stem: string }[]) : undefined;
+  const out = unpackCollection(zip, dir, manifest);
+  await ensureProjectGrid(page).catch(() => {});
+  return out.files;
+}
+
 // Flow titles clips itself and happily reuses a title: two takes of the same scene both came back as "Woman climbing
 // granite wall", which makes a clip impossible to identify by name and cost real time tonight. Renaming each finished
 // tile to our own scene name fixes it at the source - the user's suggestion, and the right one.
+// Opens a tile's own menu and returns the wanted item once it shows. The old code checked for the item with
+// isVisible({ timeout }), which never waits whatever timeout it is given, so it looked the instant the click returned.
+// With other clips rendering the page is slower, the menu came a moment later, and jobs died with "Flow's tile menu did
+// not open" (and renames silently failed) while the same tile downloaded fine through flow_download a minute later
+// (2026-12-15: two images and a clip, all finished in Flow). Now: a genuine pointer move onto the tile, its toolbar's
+// More options (a right-click only when the toolbar never shows), a real wait for the item, and up to three tries with
+// the pointer taken off the tile in between, so the next move onto it re-reveals the toolbar.
+async function openTileMenu(page: Page, tile: Locator, item: "Download" | "Rename"): Promise<Locator> {
+  const entry = page.getByRole("menuitem", { name: item === "Rename" ? UI_NAMES.rename : UI_NAMES.download });
+  let offered: string[] = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) {
+      await page.keyboard.press("Escape").catch(() => {});
+      await page.mouse.move(2, 2).catch(() => {});
+      await pause(page, 500 + attempt * 500);
+    }
+    if (await tile.locator("flow-error-tile").count().catch(() => 0)) {
+      throw new Error("This take failed in Flow (its tile shows an error), so there is nothing to download.");
+    }
+    await hoverTile(page, tile, 250);
+    const more = tile.getByRole("button", { name: UI_NAMES.moreOptions });
+    if (await more.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) await more.click({ timeout: 5000 });
+    else await tile.click({ button: "right", timeout: 5000 });
+    if (await entry.waitFor({ state: "visible", timeout: 6000 }).then(() => true, () => false)) return entry;
+    // Saying what Flow actually offered turns "locator timed out" into something that explains itself next time.
+    offered = await page
+      .locator('[role="menuitem"]:visible')
+      .evaluateAll((ms) => ms.map((m) => (m.textContent ?? "").replace(/\s+/g, " ").trim()))
+      .catch(() => []);
+    // A menu that opened without the item will not grow one on a second try (an upload offers only Delete).
+    if (offered.length) break;
+  }
+  await page.keyboard.press("Escape").catch(() => {});
+  throw new Error(
+    offered.length ? `Flow's tile menu has no ${item} item. It offered: ${offered.join(" | ")}` : `Flow's tile menu did not open (tried 3 times).`,
+  );
+}
+
+// Flow titles clips itself and happily reuses a title: two takes of the same scene both came back as "Woman climbing
+// granite wall", which makes a clip impossible to identify by name and cost real time tonight. Renaming each finished
+// tile to our own scene name fixes it at the source - the user's suggestion, and the right one. Returns true only once
+// a tile with the new title is really in the grid.
 async function renameTile(page: Page, tile: Locator, title: string): Promise<boolean> {
   try {
-    await hoverTile(page, tile);
-    const more = tile.getByRole("button", { name: UI_NAMES.moreOptions });
-    if (!(await more.isVisible({ timeout: 3000 }).catch(() => false))) return false;
-    await more.click();
-    const rename = page.getByRole("menuitem", { name: UI_NAMES.rename });
-    if (!(await rename.isVisible({ timeout: 4000 }).catch(() => false))) {
-      await page.keyboard.press("Escape");
-      return false;
-    }
-    await rename.click();
+    const rename = await openTileMenu(page, tile, "Rename");
+    await rename.click({ timeout: 5000 });
     await pause(page, 1200);
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.type(title, { delay: 8 });
     await page.keyboard.press("Enter");
-    await pause(page, 1500);
-    return true;
+    await pause(page, 1000);
+    return await page
+      .locator(`flow-grid-tile-container[aria-label="${title.replace(/"/g, '\\"')}"]`)
+      .first()
+      .waitFor({ state: "attached", timeout: 5000 })
+      .then(() => true, () => false);
   } catch {
     await page.keyboard.press("Escape").catch(() => {});
     return false;
@@ -643,18 +1291,15 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
   await useOwnDownloadDir(page);
   const resolve: TileResolver = typeof target === "function" ? target : async () => target;
   let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const tile = await resolve();
       const before = downloadsNow();
-      // Flow only shows a tile's toolbar for a real pointer move over it - Playwright's hover() does not trigger it.
-      // The toolbar's "More options" beats a right-click, which can land on the <video> and raise Chrome's own menu.
-      await hoverTile(page, tile, 250);
-      const download = await openTileDownloadMenu(page, tile);
+      const download = await openTileMenu(page, tile, "Download");
       await download.click({ timeout: 10_000 });
       // Size submenu: "720p Original size" / "1K Original size", or the best upscale the plan allows.
       const original = page.getByRole("menuitem", { name: UI_NAMES.originalSize }).first();
-      if (await original.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) {
+      if (await original.waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false)) {
         const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: UI_NAMES.upscaled }).first();
         const wanted = quality === "upscaled" && (await upscaled.isVisible().catch(() => false)) ? upscaled : original;
         await wanted.click();
@@ -675,6 +1320,8 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
     } catch (err) {
       lastError = err;
       await page.keyboard.press("Escape").catch(() => {});
+      // A failed take or a menu without Download stays that way: no point going round again.
+      if (/failed in Flow|has no Download item/.test(String(err))) break;
       await pause(page, 2000);
     }
   }
@@ -756,14 +1403,147 @@ async function ensureProjectGrid(page: Page): Promise<void> {
   await scrollToTop(page);
 }
 
-// Drives one generation in the Flow tab and returns the downloaded file paths.
+// ---- Several generations at once ------------------------------------------------------------------------------------
+// Flow renders many generations side by side, so a generation is split in two: SUBMIT (settings, frames, references,
+// the credit check, Start generation, and claiming the tiles it made) and FINISH (watch those tiles to done or failed,
+// press Flow's Retry, rename, download). Submits are serialised by the queue; finishes run concurrently.
+
+// One tab, one composer, one mouse. Everything that touches the page while generations render (a submit, a look at
+// the grid, a Retry, a rename, a download) goes through this lock, first come first served. Never nest it.
+let pageLock: Promise<unknown> = Promise.resolve();
+function withPage<T>(fn: () => Promise<T>): Promise<T> {
+  const run = pageLock.then(fn, fn);
+  pageLock = run.catch(() => undefined);
+  return run;
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Generations given more time than one-at-a-time ones: Flow shares its render time between everything in flight.
+const INFLIGHT_IMAGE_TIMEOUT_MS = 6 * 60_000;
+const INFLIGHT_VIDEO_TIMEOUT_MS = 20 * 60_000;
+// How long the grid may stay unreadable (the user scrolled it away, something unexpected sits on top) before a job
+// gives up on finding its tiles.
+const BLIND_LIMIT_MS = 3 * 60_000;
+
+// No tile carries a key linking it to the Start generation that made it: a video at rest has no media id, only a
+// title, and Flow changes that title while the clip renders and reuses it for similar takes. What IS fixed is the
+// order: the grid lists newest first, each Start generation puts its tiles at the top, and Flow's Retry replaces a
+// failed tile with a new one at the top. So every tile made since the queue was last idle (one "wave") has a slot
+// here, oldest first, and the k-th generation tile from the top of the grid belongs to the k-th slot from the end.
+// The anchor is the grid as it was when the wave began; tiles from before it end the count. Old failed tiles have no
+// id at all, so the ones that sat above the first known tile are counted and dropped (`idless`).
+interface Slot {
+  job: Job;
+  settled: boolean;
+}
+const wave: { anchor: string[]; idless: number; slots: Slot[] } = { anchor: [], idless: 0, slots: [] };
+
+interface WaveTile {
+  index: number;
+  id?: string;
+  label: string;
+  kind: "image" | "video" | "other";
+  busy: boolean;
+  error: boolean;
+  reason: string;
+  progress?: string;
+}
+
+// The tiles made in this wave, top (newest) first, as long as the grid shows its top. Our own uploads (fm-...),
+// collections and scenes are not generations and are skipped.
+async function readWave(page: Page): Promise<{ tiles: WaveTile[]; anchorSeen: boolean }> {
+  const scrolled = await page.evaluate(() => [...document.querySelectorAll(".page-container")].some((e) => e.scrollTop > 4));
+  if (scrolled) await scrollToTop(page);
+  const seen = await page.evaluate(
+    ([anchor, js]: [string[], string]) => {
+      const idOf = eval(js) as (t: Element) => string | undefined;
+      const known = new Set(anchor);
+      const tiles: WaveTile[] = [];
+      for (const [index, t] of [...document.querySelectorAll("flow-grid-tile-container")].entries()) {
+        const id = idOf(t);
+        if (id && known.has(id)) return { tiles, anchorSeen: true };
+        const label = t.getAttribute("aria-label") ?? "";
+        if (label.startsWith("fm-") || t.querySelector("flow-collection-tile, flow-scene-tile")) continue;
+        const text = (t as HTMLElement).innerText;
+        const errorTile = t.querySelector("flow-error-tile") as HTMLElement | null;
+        const video = !!t.querySelector("flow-video-tile");
+        tiles.push({
+          index,
+          id,
+          label,
+          kind: video ? "video" : t.querySelector("flow-image-tile") ? "image" : "other",
+          // Same rule as freshMedia: "NN%" showing, or a video still without its thumbnail, is not finished.
+          busy: /\d+%/.test(text) || (video && !t.querySelector('img[alt="Generated video thumbnail"], video')),
+          error: !!errorTile,
+          reason: errorTile
+            ? ((errorTile.querySelector(".error-message-text") as HTMLElement | null)?.innerText || errorTile.innerText).replace(/\s+/g, " ").trim()
+            : "",
+          progress: text.match(/\d+%/)?.[0],
+        });
+      }
+      return { tiles, anchorSeen: false };
+    },
+    [wave.anchor, TILE_ID_JS] as [string[], string],
+  );
+  if (seen.anchorSeen && wave.idless) seen.tiles.splice(Math.max(0, seen.tiles.length - wave.idless));
+  return seen;
+}
+
+// Which tile is which slot's, or undefined while that cannot be told for sure (the count does not add up).
+async function slotView(page: Page): Promise<Map<Slot, WaveTile> | undefined> {
+  const { tiles, anchorSeen } = await readWave(page);
+  const n = wave.slots.length;
+  const oldestOpen = wave.slots.findIndex((s) => !s.settled);
+  const depth = oldestOpen < 0 ? 0 : n - oldestOpen;
+  // With the anchor in view the count must match exactly; if many new tiles pushed it out of the rendered part of the
+  // grid, the open slots must at least all be in view.
+  if (anchorSeen ? tiles.length !== n : tiles.length < depth) return undefined;
+  const view = new Map<Slot, WaveTile>();
+  for (let i = 0; i < Math.min(tiles.length, n); i++) view.set(wave.slots[n - 1 - i], tiles[i]);
+  return view;
+}
+
+// Marks a slot's tile so the steps after it (hover, menus) act on exactly that element.
+async function tagTile(page: Page, tile: WaveTile, tag: string): Promise<Locator> {
+  await page.evaluate(
+    ([index, tag]: [number, string]) => document.querySelectorAll("flow-grid-tile-container")[index]?.setAttribute("data-fm-slot", tag),
+    [tile.index, tag] as [number, string],
+  );
+  return page.locator(`flow-grid-tile-container[data-fm-slot="${tag}"]`).first();
+}
+
+// Presses Flow's Retry on the slot's failed tile. The new render goes to the top of the grid, so the slot moves to the
+// newest end of the wave; the lock is held until the grid adds up again.
+async function retrySlot(page: Page, slot: Slot, tile: WaveTile): Promise<boolean> {
+  const tagged = await tagTile(page, tile, `${slot.job.id}-retry-${Date.now()}`);
+  if (!(await retryErrorTile(page, tagged).catch(() => false))) return false;
+  wave.slots.splice(wave.slots.indexOf(slot), 1);
+  wave.slots.push(slot);
+  for (let i = 0; i < 20 && !(await slotView(page)); i++) await pause(page, 1000);
+  return true;
+}
+
+// The submit half: under the page lock, set everything up, press Start generation and claim the new tiles. Returns
+// the finish half, which the queue runs alongside other jobs.
+export async function submitGeneration(job: Job): Promise<() => Promise<string[]>> {
+  const mine = await withPage(() => composeAndStart(job));
+  return () => finishGeneration(job, mine);
+}
+
+// Both halves back to back, for callers that want the files now (an agent batch's one-by-one fallback, a character
+// portrait).
 export async function runGeneration(job: Job): Promise<string[]> {
+  return (await submitGeneration(job))();
+}
+
+async function composeAndStart(job: Job): Promise<Slot[]> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
   const s = job.params;
 
   await ensureProjectGrid(page);
+  await closeAgentPanel(page);
   await setAgentMode(page, false);
   const clear = page.getByRole("button", { name: UI_NAMES.clearPrompt });
   if (await clear.isVisible().catch(() => false)) await clear.click();
@@ -776,10 +1556,10 @@ export async function runGeneration(job: Job): Promise<string[]> {
   }
 
   if (s.first_frame) {
-    await attachAsset(page, page.getByRole("button", { name: UI_NAMES.firstFrame }), await uploadAsset(page, job, s.first_frame, "start"));
+    await attachFile(page, job, s.first_frame, page.getByRole("button", { name: UI_NAMES.firstFrame }));
   }
   if (s.last_frame) {
-    await attachAsset(page, page.getByRole("button", { name: UI_NAMES.lastFrame }), await uploadAsset(page, job, s.last_frame, "end"));
+    await attachFile(page, job, s.last_frame, page.getByRole("button", { name: UI_NAMES.lastFrame }));
   }
   // Flow's composer offers Frames OR Ingredients, never both: a clip with first/last frames cannot also carry
   // reference images. The frames already pin the look, so the references are dropped and the job says so.
@@ -790,9 +1570,8 @@ export async function runGeneration(job: Job): Promise<string[]> {
       .join(" · ");
     s.reference_images = [];
   }
-  for (const [i, ref] of (s.reference_images ?? []).entries()) {
-    const name = await uploadAsset(page, job, ref, `ref${i + 1}`);
-    await attachAsset(page, page.getByRole("button", { name: UI_NAMES.addIngredients }), name);
+  for (const ref of s.reference_images ?? []) {
+    await attachFile(page, job, ref, page.getByRole("button", { name: UI_NAMES.addIngredients }));
   }
   const wanted = (s.reference_images ?? []).length;
   if (wanted) {
@@ -804,34 +1583,250 @@ export async function runGeneration(job: Job): Promise<string[]> {
   const start = page.getByRole("button", { name: UI_NAMES.startGeneration });
   if (!(await start.isEnabled())) throw new Error("Flow's Start generation button is disabled; the prompt or inputs were not accepted.");
   await scrollToTop(page);
-  const before = await mediaIds(page);
+  if (wave.slots.every((slot) => slot.settled)) {
+    // A new wave: whatever is in the grid now is old.
+    wave.anchor = await mediaIds(page);
+    wave.idless = 0;
+    wave.slots = [];
+    wave.idless = (await readWave(page)).tiles.length;
+  }
+  const already = wave.slots.length;
+  const variants = s.variants ?? 1;
   await start.click();
 
-  const variants = s.variants ?? 1;
-  const fresh = await waitForNewMedia(page, before, variants, s.type === "image" ? IMAGE_TIMEOUT_MS : VIDEO_TIMEOUT_MS, job, s.type === "image" ? "image" : "video");
-  job.progress = undefined;
-
-  mkdirSync(s.output_dir, { recursive: true });
-  const files: string[] = [];
-  for (const [i, id] of fresh.entries()) {
-    const label = fresh.length > 1 ? `${s.file_stem}-v${i + 1}` : s.file_stem;
-    // Flow names clips itself and reuses those names, so two takes of one scene come back identically titled and
-    // neither can be found by name afterwards. Renaming each finished tile to the scene's own file stem makes every
-    // later lookup - download, continue, assemble - unambiguous. Best effort: a failed rename must not lose the clip.
-    const newTitle = `${basename(s.output_dir)}-${label}`;
-    const renamed = await renameTile(page, mediaTile(page, id), newTitle).catch(() => false);
-    if (renamed) job.note = [job.note, `renamed in Flow to ${newTitle}`].filter(Boolean).join(" · ");
-    await pause(page, 800);
-    const stem = join(s.output_dir, label);
-    // A video at rest has no media id, so it is tracked by its title - which the rename just changed. Looking for the
-    // old title failed every such download after 30 s ("locator.waitFor: Timeout 30000ms exceeded ... aria-label=
-    // <the prompt>", reported by a user, 2026-10-15) while the clip sat finished and renamed in Flow.
-    const handle = renamed && id.startsWith("title:") ? `title:${newTitle}` : id;
-    files.push(...(await downloadMedia(page, handle, stem, s.download_quality)));
-    await pause(page, 1500);
+  // Claim the tiles this press made before anything else can start: they appear at the top within seconds (a video is
+  // first titled with the prompt, then counts up). x2-x4 video takes can share one tile, so a count that has stopped
+  // growing is accepted too.
+  let count = already;
+  let changed = Date.now();
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline && count < already + variants; ) {
+    await pause(page, 1000);
+    const { tiles } = await readWave(page);
+    if (tiles.length !== count) {
+      count = tiles.length;
+      changed = Date.now();
+    }
+    if (count > already && Date.now() - changed > 12_000) break;
   }
-  return files;
+  const made = Math.min(variants, count - already);
+  if (made <= 0) {
+    throw new Error(
+      "Pressed Start generation, but no new tile showed in Flow within 60 s. It may still appear and may have spent credits: " +
+        "look at the grid (flow_assets) before trying again.",
+    );
+  }
+  const mine = Array.from({ length: made }, () => ({ job, settled: false }));
+  wave.slots.push(...mine);
+  job.progress = "rendering in Flow";
+  return mine;
 }
+
+// The finish half: watch this job's own tiles, retry failures with Flow's Retry, then rename and download each one.
+async function finishGeneration(job: Job, mine: Slot[]): Promise<string[]> {
+  const s = job.params;
+  const kind = s.type === "image" ? "image" : "video";
+  const timeoutMs = s.type === "image" ? INFLIGHT_IMAGE_TIMEOUT_MS : INFLIGHT_VIDEO_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  let retriesLeft = s.retries ?? 1;
+  let failures = 0;
+  let lastReason = "";
+  const lost = new Set<Slot>();
+  let blindSince = 0;
+  let lastIds = "";
+  try {
+    let ready: { slot: Slot; tile: WaveTile }[] = [];
+    for (;;) {
+      if (Date.now() > deadline) throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Flow to finish.`);
+      await sleep(2500);
+      const outcome = await withPage(async (): Promise<"blind" | "wait" | "ready"> => {
+        const page = await getFlowPage();
+        const view = await slotView(page);
+        if (!view) return "blind";
+        const progress: string[] = [];
+        ready = [];
+        for (const slot of mine) {
+          if (lost.has(slot)) continue;
+          const tile = view.get(slot);
+          if (!tile || (!tile.busy && !tile.error && tile.kind !== kind)) return "blind";
+          if (tile.error) {
+            failures++;
+            lastReason = tile.reason;
+            if (POLICY.test(tile.reason)) {
+              const hint = /prominent|public figure|celebrit/i.test(tile.reason)
+                ? " Flow thinks a face in this scene looks like a real, well-known person, usually one from an uploaded photo or a character made from one. Retrying will not change that: use a character drawn from a description (flow_character with `describe`) instead."
+                : " Retrying the same prompt will not change that.";
+              throw new Error(`Flow refused this generation on policy grounds: "${tile.reason}" Nothing was charged.${hint}`);
+            }
+            if (retriesLeft > 0 && (await retrySlot(page, slot, tile))) {
+              retriesLeft--;
+              job.progress = "Flow failed, retrying";
+              return "wait";
+            }
+            lost.add(slot);
+            continue;
+          }
+          if (tile.busy || !tile.id) {
+            if (tile.progress) progress.push(tile.progress);
+            continue;
+          }
+          ready.push({ slot, tile });
+        }
+        job.progress = progress.length ? progress.join(", ") : ready.length ? "Flow is finishing" : "rendering in Flow";
+        if (ready.length + lost.size < mine.length) return "wait";
+        // A video is tracked by its title, which Flow may still change right after finishing: take it only once the
+        // same titles show twice running, or the rename and download look for a name that no longer exists.
+        const ids = ready.map((r) => r.tile.id).join("|");
+        const settled = !ready.some((r) => r.tile.id!.startsWith("title:")) || ids === lastIds;
+        lastIds = ids;
+        return settled ? "ready" : "wait";
+      });
+      if (outcome === "blind") {
+        blindSince ||= Date.now();
+        job.progress = "rendering in Flow (the grid does not add up yet)";
+        if (Date.now() - blindSince > BLIND_LIMIT_MS) {
+          throw new Error(
+            "Lost track of which tiles in Flow belong to this job: the grid has tiles the queue did not make (a generation started by hand?) " +
+              "or it would not show its top. The result is probably finished in Flow: use flow_assets and flow_download, and do not re-run it without checking.",
+          );
+        }
+        continue;
+      }
+      blindSince = 0;
+      if (outcome === "ready") break;
+    }
+    if (!ready.length) {
+      throw new Error(`Flow failed this generation ${failures} time(s) ("${lastReason || "Sorry, this image/video failed to generate"}"). Nothing was charged. Try again later or reword the prompt.`);
+    }
+
+    // Each take stands on its own: one that will not download no longer throws away the ones that did.
+    mkdirSync(s.output_dir, { recursive: true });
+    const files: string[] = [];
+    const missed: string[] = [];
+    const taken = new Set<string>();
+    for (const [i, r] of ready.entries()) {
+      const label = ready.length > 1 ? `${s.file_stem}-v${i + 1}` : s.file_stem;
+      try {
+        files.push(...(await withPage(() => downloadSlot(job, r, mine, taken, label, `${job.id}-${i}`))));
+      } catch (err) {
+        missed.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const failedInFlow = lost.size ? `${lost.size} of ${mine.length} take(s) failed in Flow${lastReason ? ` ("${lastReason}")` : ""}` : "";
+    if (!files.length) {
+      throw new Error(
+        `Flow finished ${ready.length} take(s) but none could be downloaded (${missed.join("; ")})${failedInFlow ? `; ${failedInFlow}` : ""}. ` +
+          "The media is in Flow: flow_download fetches it by title without spending credits again.",
+      );
+    }
+    const notDownloaded = missed.length ? `not downloaded: ${missed.join("; ")} (flow_download fetches it by title, free)` : "";
+    job.note = [job.note, failedInFlow, notDownloaded].filter(Boolean).join(" · ");
+    job.progress = undefined;
+    return files;
+  } finally {
+    for (const slot of mine) slot.settled = true;
+  }
+}
+
+// For scripts/test-slots.mjs, which drives these against a stand-in grid in a throwaway Chrome.
+export const slotInternals = { wave, readWave, slotView, retrySlot, pickTake, openTileMenu, renameTile, scrollUntil };
+
+// Which finished tile to download for a slot. A job's takes are interchangeable, and Flow does not keep them in a
+// fixed order: when one take of an x2 image failed, the slot that had been seen finished could point at the failed
+// tile a moment later. So the slot's own tile is taken if it is still a finished take, else any finished take of the
+// same job that has not been downloaded yet.
+function pickTake(view: Map<Slot, WaveTile> | undefined, mine: Slot[], slot: Slot, kind: string, taken: Set<string>): WaveTile | undefined {
+  const usable = (t?: WaveTile): t is WaveTile => !!t && !t.busy && !t.error && t.kind === kind && !!t.id && !taken.has(t.id);
+  const own = view?.get(slot);
+  return usable(own) ? own : mine.map((m) => view?.get(m)).find(usable);
+}
+
+// Scrolls the grid from the top until the target is mounted.
+async function scrollUntil(page: Page, target: Locator): Promise<boolean> {
+  await scrollToTop(page);
+  for (let step = 0; step < 200; step++) {
+    if (await target.count()) return true;
+    const moved = await page.evaluate(() => {
+      const el = document.querySelector(".page-container");
+      if (!el) return false;
+      const before = el.scrollTop;
+      el.scrollTop = before + el.clientHeight * 0.8;
+      return el.scrollTop > before;
+    });
+    if (!moved) return false;
+    await pause(page, 500);
+  }
+  return false;
+}
+
+// Renames the take's finished tile to <project>-<stem> and downloads it. Flow names clips itself and reuses those
+// names, so two takes of one scene come back identically titled and neither can be found by name afterwards; our own
+// name makes every later lookup (download, continue, assemble) unambiguous. Best effort: a failed rename must not lose
+// the clip, and when the queue's own route fails the take is looked up the way flow_download does it (by media id, or
+// by title), which is what always worked by hand.
+async function downloadSlot(
+  job: Job,
+  seen: { slot: Slot; tile: WaveTile },
+  mine: Slot[],
+  taken: Set<string>,
+  label: string,
+  tag: string,
+): Promise<string[]> {
+  const page = await getFlowPage();
+  const s = job.params;
+  const kind = s.type === "image" ? "image" : "video";
+  const stem = join(s.output_dir, label);
+  const quality = s.download_quality ?? "original";
+  const newTitle = `${basename(s.output_dir)}-${label}`;
+  let known = seen.tile;
+  let renamed = false;
+  let firstError: unknown;
+  try {
+    const tile = pickTake(await slotView(page), mine, seen.slot, kind, taken);
+    if (tile) {
+      known = tile;
+      const tagged = await tagTile(page, tile, tag);
+      renamed = await renameTile(page, tagged, newTitle).catch(() => false);
+      if (renamed) job.note = [job.note, `renamed in Flow to ${newTitle}`].filter(Boolean).join(" · ");
+      // A video at rest has no media id, so it is tracked by its title - which the rename just changed.
+      const handle = renamed && tile.id!.startsWith("title:") ? `title:${newTitle}` : tile.id!;
+      taken.add(handle);
+      // A tile that has just finished rendering is still settling and the grid re-renders around it, so give it a moment.
+      await scrollToTop(page);
+      await pause(page, 2500);
+      const byHandle = tileByIdOrTitle(page, handle, renamed ? newTitle : undefined);
+      // An image's media id is exact; a video's title might be shared with another take, so the marked element wins.
+      const resolve: TileResolver = handle.startsWith("title:")
+        ? async () => ((await tagged.count()) ? tagged : byHandle())
+        : async () => byHandle().catch(async () => ((await tagged.count()) ? tagged : byHandle()));
+      try {
+        return await downloadTile(page, resolve, stem, quality);
+      } catch (err) {
+        if (/failed in Flow/.test(String(err))) throw err;
+        firstError = err;
+      }
+    } else if (known.id) taken.add(known.id);
+
+    // flow_download's route: find the take again from the top of the grid, by media id (images) or title (videos).
+    const title = (renamed ? newTitle : known.label).replace(/…$/, "").trim();
+    const target =
+      known.id && !known.id.startsWith("title:")
+        ? mediaTile(page, known.id)
+        : page.locator(`flow-grid-tile-container[aria-label^="${title.replace(/"/g, '\\"')}"]:has([src])`).first();
+    await ensureProjectGrid(page);
+    await dismissOverlays(page);
+    if (!title && !(known.id && !known.id.startsWith("title:"))) throw firstError ?? new Error("The finished take has no title or id to look it up by.");
+    if (!(await scrollUntil(page, target))) throw firstError ?? new Error(`"${title}" is not in Flow's grid any more.`);
+    try {
+      return await downloadTile(page, async () => target, stem, quality);
+    } catch (err) {
+      const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+      throw new Error(firstError ? `${why(firstError)}; looked up again by ${title ? `title "${title}"` : "media id"}: ${why(err)}` : why(err));
+    }
+  } finally {
+    await scrollToTop(page).catch(() => undefined);
+  }
+}
+
 
 export interface FlowAsset {
   name: string;
@@ -856,11 +1851,14 @@ async function scanGrid(page: Page, stopAt?: (assets: FlowAsset[]) => boolean): 
           // like a still in the Library and download as a ZIP of loose clips.
           kind: t.querySelector("flow-scene-tile") ? ("scene" as const) : t.querySelector("flow-video-tile") ? ("video" as const) : ("image" as const),
           id: (eval(js) as (t: Element) => string | undefined)(t),
+          // A collection sits in the grid as a tile of its own (2026-11-07). It is not media, and its thumbnail
+          // changes whenever something is added, so it would pass for a brand-new image.
+          collection: !!t.querySelector("flow-collection-tile"),
         })),
       TILE_ID_JS,
     );
     for (const a of batch) {
-      if (!a.name) continue;
+      if (!a.name || a.collection) continue;
       const known = seen.get(a.name);
       if (!known) seen.set(a.name, a);
       else if (!known.id && a.id) known.id = a.id;
@@ -1126,6 +2124,12 @@ const loadLooks = (): Record<string, string> => {
   }
 };
 export const characterLook = (name: string): string | undefined => loadLooks()[name.toLowerCase()];
+export function forgetCharacter(name: string): void {
+  const all = loadLooks();
+  if (!(name.toLowerCase() in all)) return;
+  delete all[name.toLowerCase()];
+  writeFileSync(LOOKS_FILE, JSON.stringify(all, null, 2));
+}
 export function rememberCharacter(name: string, look: string): void {
   const all = { ...loadLooks(), [name.toLowerCase()]: look.trim() };
   mkdirSync(HOME_DIR, { recursive: true });
@@ -1293,6 +2297,126 @@ export async function runEdit(job: Job): Promise<string[]> {
   return saved;
 }
 
+// Flow's Extend (mapped and run live 2026-11-24): in the clip's scene editor, the `Add clip` button after the timeline
+// clip opens a menu with "Extend"; the prompt box becomes "What happens next?", and the `Settings trigger` opens an
+// "Extend Length" slider (3-10, value = seconds) with a quote. Flow adds the new seconds to the SAME clip and the same
+// grid tile (no new tile), so the finished file is that tile downloaded again: 3 s + 3 s came back as one 6.0 s clip
+// with a seamless join. Escape with no menu open leaves the editor, so popovers are closed by clicking their trigger.
+export async function runExtend(job: Job): Promise<string[]> {
+  const state = await getFlowState();
+  if (!state.signedIn || !state.inProject) throw new Error(state.hint);
+  const page = await getFlowPage();
+  const s = job.params;
+  const title = s.extend_asset!;
+  const seconds = s.duration ?? 8;
+
+  await ensureProjectGrid(page);
+  await closeAgentPanel(page);
+  await setAgentMode(page, false);
+  const matches = (a: FlowAsset) => a.kind === "video" && a.name.toLowerCase().startsWith(title.toLowerCase());
+  const found = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
+  if (!found) throw new Error(`No video whose title starts with "${title}". Use flow_assets to list titles.`);
+  const tile = tileOf(page, found);
+  await tile.scrollIntoViewIfNeeded();
+  await tile.click();
+  await page.waitForURL(/\/edit\//, { timeout: 20_000 });
+  await pause(page, 2500);
+
+  const total = async () => /Total duration:?\s*(\d+):(\d+):(\d+)/.exec(await page.locator("main").first().innerText())?.slice(1).map(Number);
+  const before = await total();
+  const leave = async () => {
+    const exit = page.getByRole("button", { name: "Exit extend mode" });
+    if (await exit.isVisible().catch(() => false)) await exit.click().catch(() => {});
+    await page.getByRole("button", { name: "Back button to go to previous page" }).click().catch(() => {});
+    await pause(page, 2000);
+  };
+
+  await page.getByRole("button", { name: "Add clip" }).last().click();
+  await page.getByRole("menuitem", { name: /Extend/ }).click({ timeout: 8000 });
+  const box = page.getByRole("textbox", { name: "What happens next?" });
+  await box.waitFor({ state: "visible", timeout: 10_000 });
+
+  // Length and quote. The slider's value is the length in seconds.
+  const trigger = page.getByRole("button", { name: "Settings trigger" });
+  await trigger.click();
+  const slider = page.getByRole("slider", { name: "Extend Length" });
+  await slider.waitFor({ state: "visible", timeout: 8000 });
+  // One Escape closes this popover (checked live); with nothing open, Escape would leave the editor, so only then.
+  const closePopover = async () => {
+    if (!(await slider.isVisible().catch(() => false))) return;
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+    await page.keyboard.press("Escape");
+    await slider.waitFor({ state: "hidden", timeout: 4000 }).catch(() => {});
+  };
+  const min = Number(await slider.getAttribute("min"));
+  const max = Number(await slider.getAttribute("max"));
+  if (seconds < min || seconds > max) {
+    await closePopover();
+    await leave();
+    throw new Error(`Flow extends by ${min} to ${max} s at a time; ${seconds} s is outside that. Nothing was generated.`);
+  }
+  await slider.focus();
+  await page.keyboard.press("Home");
+  for (let i = 0; i < seconds - min; i++) await page.keyboard.press("ArrowRight");
+  await pause(page, 500);
+  const quote = await page.getByRole("link", { name: /^\d[\d,]*\s+credits?$/ }).first().innerText();
+  const cost = Number(quote.match(/\d+/)?.[0] ?? NaN);
+  const landed = Number(await slider.inputValue());
+  await closePopover();
+  await pause(page, 400);
+  if (landed !== seconds) {
+    await leave();
+    throw new Error(`Flow's Extend Length slider did not land on ${seconds} s (it shows ${landed} s). Nothing was generated.`);
+  }
+  if (Number.isNaN(cost) || cost > s.max_credits) {
+    await leave();
+    throw new Error(`Flow quotes ${quote} for this extension, above max_credits=${s.max_credits}. Nothing was generated. Raise max_credits or extend by fewer seconds.`);
+  }
+  job.credits = cost;
+
+  await box.click();
+  await page.keyboard.type(s.prompt.replace(/\s*\n+\s*/g, " ").trim(), { delay: 8 });
+  await pause(page, 600);
+  const start = page.getByRole("button", { name: "Start generation" });
+  if (!(await start.isEnabled())) {
+    await leave();
+    throw new Error("Flow did not accept the extension prompt (Start generation stayed disabled). Nothing was generated.");
+  }
+  await start.click();
+
+  // While it renders the timeline clip carries the class `is-extend-generating` and the view shows "NN%".
+  const generating = page.locator(".timeline-contents .is-extend-generating");
+  const deadline = Date.now() + EDIT_TIMEOUT_MS;
+  let seen = false;
+  for (;;) {
+    await pause(page, 3000);
+    const busy = (await generating.count()) > 0;
+    const text = await page.locator("main").first().innerText();
+    const pct = text.match(/(\d+)%/)?.[0];
+    job.progress = pct;
+    if (busy || pct) seen = true;
+    else if (seen) break;
+    else if (Date.now() > deadline - EDIT_TIMEOUT_MS + 20_000) {
+      const failure = text.split("\n").find((l) => FAILURE_TEXT.test(l));
+      throw new Error(`Flow did not start the extension${failure ? `: ${failure.slice(0, 300)}` : "."} Check the clip in Flow before trying again.`);
+    }
+    if (Date.now() > deadline) throw new Error("Timed out waiting for Flow to finish the extension. Check the clip in Flow before trying again: it may still finish and be charged.");
+  }
+  job.progress = undefined;
+  const after = await total();
+  const secs = (t?: number[]) => (t ? t[0] * 60 + t[1] : NaN);
+  if (before && after && !(secs(after) > secs(before))) {
+    const failure = (await page.locator("main").first().innerText()).split("\n").find((l) => FAILURE_TEXT.test(l));
+    await page.getByRole("button", { name: "Back button to go to previous page" }).click().catch(() => {});
+    throw new Error(`Flow finished but the clip did not get longer (still ${secs(before)} s)${failure ? `: ${failure.slice(0, 300)}` : ""}.`);
+  }
+
+  await page.getByRole("button", { name: "Back button to go to previous page" }).click();
+  await pause(page, 2500);
+  mkdirSync(s.output_dir, { recursive: true });
+  return downloadAsset(found.name, join(s.output_dir, s.file_stem), s.download_quality ?? "original");
+}
+
 // The agent session panel hides the composer, so a toggle attempted underneath it does nothing at all. Leaving agent
 // mode on then breaks the NEXT job, which expects the plain composer - a free character build failed that way. So this
 // confirms the toggle actually landed rather than assuming the click worked.
@@ -1305,6 +2429,7 @@ async function setAgentMode(page: Page, on: boolean): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt++) {
     await clearBackdrops(page);
     await closeAgentSettings(page);
+    await closeAgentPanel(page);
     if ((await agentModeEnabled(agent).catch(() => !on)) === on) return;
     await agent.click({ timeout: 8000 }).catch((err: Error) => {
       const lines = err.message.split("\n").map((l) => l.trim());
@@ -1321,18 +2446,29 @@ async function setAgentMode(page: Page, on: boolean): Promise<void> {
 async function setAgentSettings(page: Page, confirm: "Always" | "Never", imageAspect?: string): Promise<void> {
   // Scoped to the prompt box: Flow added a second "Settings" button to the top bar ("View settings", seen 2026-10-13),
   // and an unscoped lookup matched both and failed every agent batch.
+  // Renamed "Settings" -> "Agent settings" on 2026-11-21; either name works.
   await clearBackdrops(page);
   await page.locator("flow-base-prompt-box").getByRole("button", { name: UI_NAMES.settings }).click();
   try {
+    const panel = page.locator("flow-agent-panel");
     await page.getByRole("heading", { name: "Agent settings" }).waitFor({ state: "visible", timeout: 8000 });
-    await page.getByRole("radio", { name: new RegExp(`^${confirm}`) }).click();
+    await panel.getByRole("radio", { name: new RegExp(`^${confirm}`) }).click();
     if (imageAspect) {
-      await page.getByRole("radio", { name: imageAspect, exact: true }).first().click();
-      await page.getByRole("radio", { name: "x1", exact: true }).first().click();
+      // Aspect, outputs and model now live in the "Image defaults" sub-panel, and every change saves by itself.
+      const defaults = panel.getByRole("button", { name: /^Image defaults/ });
+      if (await defaults.isVisible().catch(() => false)) {
+        await defaults.click();
+        await page.getByRole("heading", { name: "Image defaults" }).waitFor({ state: "visible", timeout: 8000 });
+      }
+      // Model first: on 2.1 a new shape could hide the model choice, as it does in the composer.
       await pickAgentImageModel(page);
+      await pickAspect(page, imageAspect, panel);
+      await panel.getByRole("radio", { name: "x1", exact: true }).first().click();
     }
     await pause(page, 300);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    // The old panel had a Save button; the new one saves as you go.
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    if (await save.isVisible().catch(() => false)) await save.click();
     await pause(page, 1200);
   } finally {
     // Saved or not, never leave the panel covering the composer: the next step needs the Agent button.
@@ -1347,10 +2483,11 @@ async function closeAgentSession(page: Page): Promise<void> {
     await page.getByRole("button", { name: "Close", exact: true }).click();
     await pause(page, 1000);
   }
+  await closeAgentPanel(page);
   const clear = page.getByRole("button", { name: UI_NAMES.clearPrompt });
   if (await clear.isVisible().catch(() => false)) await clear.click();
   else {
-    await page.locator(".ProseMirror").first().click();
+    await composerBox(page).click();
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.press("Delete");
   }
@@ -1363,7 +2500,17 @@ const words = (text: string) => new Set(text.toLowerCase().match(/[a-z0-9']{3,}/
 // Returns, per scene, the indexes of the tiles that belong to it (best match first). A tile counts when at least
 // half of the scene's meaningful words appear in the prompt Flow stored for that tile.
 export function matchScenes(scenes: string[], prompts: string[]): number[][] {
-  const sceneWords = scenes.map(words);
+  // Words that most scenes share (a long common style paragraph) say nothing about WHICH scene a picture is, and they
+  // drowned the distinctive ones: 8 scenes sharing one style text matched 1 of 7 pictures (2026-11-07). Match on what
+  // is particular to each scene.
+  const all = scenes.map(words);
+  const count = new Map<string, number>();
+  for (const ws of all) for (const w of ws) count.set(w, (count.get(w) ?? 0) + 1);
+  const common = (w: string) => scenes.length > 2 && (count.get(w) ?? 0) >= Math.max(2, Math.ceil(scenes.length * 0.6));
+  const sceneWords = all.map((ws) => {
+    const own = new Set([...ws].filter((w) => !common(w)));
+    return own.size >= 3 ? own : ws;
+  });
   const pairs: { scene: number; tile: number; score: number }[] = [];
   prompts.forEach((prompt, tile) => {
     const have = words(prompt);
@@ -1378,7 +2525,8 @@ export function matchScenes(scenes: string[], prompts: string[]): number[][] {
   // First give every scene its single best tile, then hand leftover tiles to their best scene as extra takes.
   for (const firstPass of [true, false]) {
     for (const { scene, tile, score } of pairs) {
-      if (score < 0.5 || usedTiles.has(tile) || (firstPass && out[scene].length)) continue;
+      // a third of a scene's own words is plenty once the shared boilerplate is gone (the agent paraphrases)
+      if (score < 0.3 || usedTiles.has(tile) || (firstPass && out[scene].length)) continue;
       out[scene].push(tile);
       usedTiles.add(tile);
     }
@@ -1390,7 +2538,12 @@ interface RoundOutcome {
   produced: number;
   timedOut: boolean;
   failedTiles: number;
+  // What the agent wrote back, when it drew nothing (it answers in text instead of generating).
+  reply?: string;
 }
+
+// Scenes per request to Flow's agent. 17 and 20 worked; 30 and 39 came back with nothing drawn (2026-11-07).
+const AGENT_CHUNK = 20;
 
 // One pass through Flow's agent for the given scene numbers: ask, wait, match the new tiles back to those scenes
 // and download them. Returns how many scenes it actually delivered.
@@ -1406,6 +2559,9 @@ function step(job: Job, text: string | undefined): void {
   if (!t0s.has(job)) t0s.set(job, Date.now());
   console.error(`[flow-mcp ${job.id}] ${((Date.now() - t0s.get(job)!) / 1000).toFixed(1)}s ${text}`);
 }
+
+// One collection per batch, named after its folder and job, so a rerun never mixes with an older set.
+const collectionFor = (job: Job) => `${basename(job.params.output_dir)}-${job.id}`;
 
 async function agentRound(
   page: Page,
@@ -1439,7 +2595,7 @@ async function agentRound(
       await attachAsset(page, page.getByRole("button", { name: "Add ingredients to the prompt box" }), name);
       await pause(page, 700);
     }
-    const attached = await page.getByRole("button", { name: "Ingredient" }).count();
+    const attached = await page.getByRole("button", { name: UI_NAMES.attachedIngredient }).count();
     if (attached < assets.length) throw new Error(`Only ${attached} of ${assets.length} reference image(s) attached in the agent composer.`);
   }
   const usesOf = (i: number) => s.agent_scene_refs?.[i];
@@ -1459,11 +2615,12 @@ async function agentRound(
     ? `${indexes.length} image(s) from the last batch failed to generate. Generate them again now, one image per scene`
     : `Generate exactly ${indexes.length} separate images, one image per scene, in scene order`;
   const ask = `${lead}. Images only, never video. ${aspect} aspect ratio. Do not ask questions, generate them now.${legend} ${script}`;
-  await page.locator(".ProseMirror").first().click();
+  await composerBox(page).click();
   await page.keyboard.insertText(ask);
   await pause(page, 800);
   const start = page.getByRole("button", { name: UI_NAMES.startGeneration });
   if (!(await start.isEnabled())) throw new Error("Flow's agent did not accept the script (Start generation stayed disabled).");
+  const textBefore = new Set((await page.locator("body").innerText().catch(() => "")).split("\n").map((l) => l.trim()));
   await start.click();
 
   // The agent shows a Stop button while it works and "NN%" on every tile it is rendering.
@@ -1494,6 +2651,17 @@ async function agentRound(
     .then((r) => r.errors)
     .catch(() => 0);
   const fresh = (await scanGrid(page)).filter((t) => t.id && !before.has(t.id) && !beforeNames.has(t.name) && t.kind === "image");
+  if (!fresh.length) {
+    // Nothing drawn: keep what the agent wrote instead, so the reason reaches the user rather than a silent retry.
+    const reply = (await page.locator("body").innerText().catch(() => ""))
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.length > 25 && !textBefore.has(l) && !/^\d+%/.test(l) && !l.startsWith("Generate exactly") && !l.includes("Scene 1"))
+      .join(" ")
+      .slice(0, 600);
+    await closeAgentSession(page);
+    return { produced: 0, timedOut, failedTiles, reply: reply || undefined };
+  }
 
   // Tiles finish in any order and the agent rewords prompts, so each image is matched back to its scene by the
   // prompt Flow stored for it ("Reuse prompt" puts that text in the composer).
@@ -1506,7 +2674,7 @@ async function agentRound(
     await el.hover();
     await el.getByRole("button", { name: UI_NAMES.reusePrompt }).click();
     await pause(page, 900);
-    prompts.push(await page.locator(".ProseMirror").first().innerText());
+    prompts.push(await composerBox(page).innerText());
   }
   await closeAgentSession(page);
 
@@ -1516,21 +2684,31 @@ async function agentRound(
   );
   const drop = Number(process.env.FLOW_MCP_SIMULATE_MISSING ?? 0); // test hook: pretend this scene number failed
   mkdirSync(s.output_dir, { recursive: true });
-  let produced = 0;
+  const wanted: { scene: number; id: string; stem: string }[] = [];
   for (const [n, tileIndexes] of assigned.entries()) {
     const sceneIndex = indexes[n];
     if (!tileIndexes.length || (numberOf(sceneIndex) === drop && !s.agent_numbers)) continue;
-    for (const [v, tileIndex] of tileIndexes.entries()) {
-      const id = fresh[tileIndex].id!;
+    for (const [v, tileIndex] of tileIndexes.entries())
+      wanted.push({ scene: sceneIndex, id: fresh[tileIndex].id!, stem: join(s.output_dir, `scene-${String(numberOf(sceneIndex)).padStart(2, "0")}${v ? `-v${v + 1}` : ""}`) });
+  }
+  let produced = 0;
+  if ((s.download_quality ?? "original") === "original" && wanted.length) {
+    // The user's way (2026-11-07): gather the whole batch into one collection and fetch it as ONE ZIP, instead of a
+    // tile menu per image (4.2 s each). Originals only; an upscaled batch still goes tile by tile.
+    const saved = await collectAndDownload(page, job, collectionFor(job), wanted);
+    files.push(...saved.values());
+  } else {
+    for (const w of wanted) {
       const started = Date.now();
       // New tiles sit at the top of the grid, so a scan is only needed when this one has scrolled out of the page.
-      if (!(await mediaTile(page, id).count())) await scanGrid(page, (seen) => seen.some((x) => x.id === id));
-      const stem = join(s.output_dir, `scene-${String(numberOf(sceneIndex)).padStart(2, "0")}${v ? `-v${v + 1}` : ""}`);
-      step(job, `downloading scene ${numberOf(sceneIndex)}`);
-      files.push(...(await downloadTile(page, mediaTile(page, id), stem, s.download_quality ?? "original")));
+      if (!(await mediaTile(page, w.id).count())) await scanGrid(page, (seen) => seen.some((x) => x.id === w.id));
+      step(job, `downloading scene ${numberOf(w.scene)}`);
+      files.push(...(await downloadTile(page, mediaTile(page, w.id), w.stem, s.download_quality ?? "original")));
       await pause(page, Math.max(0, downloadPace() - (Date.now() - started)));
     }
-    done.add(sceneIndex);
+  }
+  for (const scene of new Set(wanted.map((w) => w.scene))) {
+    done.add(scene);
     produced++;
   }
   return { produced, timedOut, failedTiles };
@@ -1666,10 +2844,13 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
 
   const files: string[] = [];
   const done = new Set<number>();
+  const firstNumber = Number(s.file_stem.match(/\d+/)?.[0] ?? 1);
+  const numberOf = (i: number) => s.agent_numbers?.[i] ?? firstNumber + i;
   let agentTimedOut = false;
   let failedTiles = 0;
   let agentRetries = 0;
   let agentProblem = "";
+  let collectionProblem = "";
   try {
     // References are uploaded once with readable names (the agent sees them), before Agent mode hides the upload menu.
     if (s.agent_refs?.length && !s.agent_ref_assets?.length) {
@@ -1678,7 +2859,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
       for (const [k, r] of s.agent_refs.entries()) {
         step(job, `uploading reference ${k + 1} of ${s.agent_refs.length} (${r.name})`);
         const label = r.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || `ref${k + 1}`;
-        assets.push(await uploadAsset(page, job, r.image, label));
+        assets.push(await ensureUploaded(page, job, r.image, label));
       }
       s.agent_ref_assets = assets;
     }
@@ -1686,23 +2867,34 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     await setAgentMode(page, true);
     step(job, "setting the agent to generate without asking");
     await setAgentSettings(page, "Never", s.aspect_ratio ?? "16:9");
-    for (let round = 0; round < 3; round++) {
+    rounds: for (let round = 0; round < 3; round++) {
       const todo = scenes.map((_, i) => i).filter((i) => !done.has(i));
       if (!todo.length) break;
       if (round) {
         agentRetries += todo.length;
         job.progress = `asking the agent again for ${todo.length} scene(s)`;
       }
-      const out = await agentRound(page, job, scenes, todo, round > 0, files, done);
-      agentTimedOut ||= out.timedOut;
-      failedTiles = out.failedTiles;
-      if (!out.produced) break; // the agent delivered nothing this round: stop asking it
+      for (let c = 0; c < todo.length; c += AGENT_CHUNK) {
+        const chunk = todo.slice(c, c + AGENT_CHUNK);
+        if (todo.length > AGENT_CHUNK) step(job, `asking the agent for scenes ${numberOf(chunk[0])}-${numberOf(chunk[chunk.length - 1])}`);
+        const out = await agentRound(page, job, scenes, chunk, round > 0, files, done);
+        agentTimedOut ||= out.timedOut;
+        failedTiles = out.failedTiles;
+        if (!out.produced) {
+          // The agent drew nothing for a whole request: stop asking it, and never quietly switch to one by one.
+          if (!done.size) agentProblem = `it drew nothing${out.reply ? `; it said: "${out.reply}"` : ""}.`;
+          break rounds;
+        }
+      }
     }
   } catch (err) {
+    // A download that stopped is NOT a reason to make the images again or to fetch them another way: they exist in
+    // Flow. Stop, and say where they are.
+    if (err instanceof CollectionError) collectionProblem = err.message;
     // Agent mode could not be used (2026-10-13: "Could not switch Agent mode on" failed a whole 11-image batch with
     // nothing made). Whatever the agent did not deliver is made one by one below instead: slower, but the batch still
     // ends with every image.
-    agentProblem = (err as Error).message;
+    else agentProblem = (err as Error).message;
   } finally {
     step(job, "putting the agent settings back");
     await ensureProjectGrid(page).catch(() => {});
@@ -1712,11 +2904,23 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     await setAgentMode(page, false).catch(() => {});
   }
 
+  // Agent mode failing outright is NOT a reason to make the whole batch one image at a time (the user, 2026-11-07:
+  // "I always see you creating one by one"). Stop and say why; the one-by-one route is only for the few scenes a
+  // working agent dropped.
+  if (agentProblem && !done.size) {
+    throw new Error(`Flow's agent could not run this batch: ${agentProblem} Nothing was made one by one instead.`);
+  }
+  if (collectionProblem) {
+    throw new Error(
+      `${collectionProblem} The images are in Flow (collection "${collectionFor(job)}" if they were moved there): ` +
+        `flow_download with collection "${collectionFor(job)}" fetches them as one ZIP without generating anything. ` +
+        (files.length ? `Saved before it stopped: ${files.length} file(s) in ${s.output_dir}.` : "Nothing was saved yet."),
+    );
+  }
+
   // Anything the agent still has not delivered is generated one by one, which is slower but exact.
   const missing = scenes.map((_, i) => i).filter((i) => !done.has(i));
   const failed: number[] = [];
-  const base = Number(s.file_stem.match(/\d+/)?.[0] ?? 1);
-  const numberOf = (i: number) => s.agent_numbers?.[i] ?? base + i;
   const stillFails = Number(process.env.FLOW_MCP_SIMULATE_FAILED ?? 0); // test hook: pretend this scene failed for good
   // A scene made one by one keeps its references: the uploaded copies when there are some, else the original files.
   const refsFor = (i: number): string[] | undefined => {
@@ -1729,6 +2933,13 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
       .slice(0, 3);
     return picked.length ? picked.map(({ r, k }) => (s.agent_ref_assets?.[k] ? `${ASSET_PREFIX}${s.agent_ref_assets[k]}` : r.image)) : undefined;
   };
+  // One by one is only for the odd scene a working agent dropped. More than a few go back as "still failed", and
+  // Retry asks the agent again for just those, in bulk.
+  const MAX_ONE_BY_ONE = 3;
+  if (missing.length > MAX_ONE_BY_ONE) {
+    failed.push(...missing.map(numberOf));
+    missing.length = 0;
+  }
   for (const [n, i] of missing.entries()) {
     job.progress = `re-running scene ${numberOf(i)} one by one (${n + 1}/${missing.length})`;
     if (numberOf(i) === stillFails && !job.params.agent_numbers) {
@@ -1783,4 +2994,46 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
 
   if (balance !== undefined && left !== undefined) job.credits = balance - left;
   return files;
+}
+
+// A fresh Flow project, so a film can start from scratch without anyone clicking. Mapped live (2026-10-30): Flow's home
+// page has one button "New project", which opens /project/<uuid>; on the project page the name is a text box whose
+// accessible name is "Editable text" (it holds Flow's default name, e.g. "Oct 29 - 22:17").
+export async function createProject(title?: string): Promise<{ id: string; url: string; title: string }> {
+  const page = await getFlowPage();
+  await page.goto(inEnglish(FLOW_URL), { waitUntil: "domcontentloaded" });
+  const button = page.getByRole("button", { name: /new project/i }).first();
+  await button.waitFor({ state: "visible", timeout: 30_000 }).catch(() => {
+    throw new Error("Flow's home page shows no \"New project\" button. Check the Flow window is signed in.");
+  });
+  await button.click();
+  await page.waitForURL(/\/project\/[0-9a-f-]{36}/, { timeout: 30_000 }).catch(() => {
+    throw new Error("Pressed \"New project\" but Flow did not open a project within 30 s.");
+  });
+  const id = page.url().match(/\/project\/([0-9a-f-]{36})/)![1];
+  await closeWhatsNew(page);
+  const name = page.getByRole("textbox", { name: "Editable text" }).first();
+  await name.waitFor({ state: "visible", timeout: 15_000 }).catch(() => undefined);
+  if (title?.trim()) {
+    await name.fill(title.trim()).catch(() => undefined);
+    await name.press("Enter").catch(() => undefined);
+    await page.waitForTimeout(1200);
+  }
+  const shown = (await name.inputValue().catch(() => "")) || title || "";
+  return { id, url: `https://flow.google.com/project/${id}`, title: shown };
+}
+
+export async function openProject(id: string): Promise<{ id: string; url: string; title: string }> {
+  const page = await getFlowPage();
+  const url = new URL(`project/${id}`, FLOW_URL);
+  if (new URL(page.url()).pathname !== url.pathname) {
+    await page.goto(inEnglish(url.href), { waitUntil: "domcontentloaded", timeout: 25_000 });
+  }
+  await closeWhatsNew(page);
+  const name = page.getByRole("textbox", { name: "Editable text" }).first();
+  await name.waitFor({ state: "visible", timeout: 15_000 }).catch(() => {
+    throw new Error("Flow did not open the project. Verify the link and that the signed-in account has access.");
+  });
+  if (new URL(page.url()).pathname !== url.pathname) throw new Error("Flow redirected away from the requested project.");
+  return { id, url: url.href, title: await name.inputValue() };
 }
