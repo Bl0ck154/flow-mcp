@@ -1435,17 +1435,45 @@ async function showAllMedia(page: Page, thorough = false): Promise<void> {
   await clearBackdrops(page);
 }
 
+function projectRoot(url: string): string | undefined {
+  return url.match(/^https:\/\/[^/]+\/project\/[0-9a-f-]{36}(?=\/|\?|#|$)/i)?.[0];
+}
+
 async function ensureProjectGrid(page: Page): Promise<void> {
+  const root = projectRoot(page.url());
   await dismissOverlays(page);
-  const root = page.url().match(/^https:\/\/[^/]+\/project\/[0-9a-f-]{36}/)?.[0];
   // Compared by path: an address ending in ?hl=en is already the grid.
   if (root && new URL(page.url()).pathname !== new URL(root).pathname) {
-    await page.goto(inEnglish(root), { waitUntil: "domcontentloaded" });
+    await page.goto(inEnglish(root), { waitUntil: "domcontentloaded", timeout: 15_000 });
     await pause(page, 2500);
   }
   await showAllMedia(page, true);
   await pause(page, 800);
   await scrollToTop(page);
+}
+
+// A watcher must read its own project's All media grid, not a character/scene/filter view.
+async function restoreTrackingGrid(
+  page: Page,
+  root: string,
+  force = false,
+  ensureGrid = ensureProjectGrid,
+): Promise<void> {
+  const current = projectRoot(page.url());
+  if (current && current !== root) throw new Error("Flow is open on a different project; the submitted generation is no longer safe to track.");
+  if (/accounts\.google\.com|\/about(?:[/?#]|$)/.test(page.url())) throw new Error("Flow is signed out; cannot track the submitted generation.");
+  if (!current) {
+    await page.goto(inEnglish(root), { waitUntil: "domcontentloaded", timeout: 15_000 });
+    await ensureGrid(page);
+  } else if (force || new URL(page.url()).pathname !== new URL(root).pathname) {
+    await ensureGrid(page);
+  }
+  if (projectRoot(page.url()) !== root || new URL(page.url()).pathname !== new URL(root).pathname)
+    throw new Error("Could not restore the submitted generation's project grid.");
+}
+
+function checkTrackingCancelled(job: Job): void {
+  if (job.cancelRequested) throw new Error("Local generation tracking cancelled.");
 }
 
 // ---- Several generations at once ------------------------------------------------------------------------------------
@@ -1483,7 +1511,8 @@ const INFLIGHT_IMAGE_TIMEOUT_MS = 6 * 60_000;
 const INFLIGHT_VIDEO_TIMEOUT_MS = 20 * 60_000;
 // How long the grid may stay unreadable (the user scrolled it away, something unexpected sits on top) before a job
 // gives up on finding its tiles.
-const BLIND_LIMIT_MS = 3 * 60_000;
+const BLIND_LIMIT_MS = 60_000;
+const GRID_RECOVERY_INTERVAL_MS = 15_000;
 
 // No tile carries a key linking it to the Start generation that made it: a video at rest has no media id, only a
 // title, and Flow changes that title while the clip renders and reuses it for similar takes. What IS fixed is the
@@ -1496,7 +1525,7 @@ interface Slot {
   job: Job;
   settled: boolean;
 }
-const wave: { anchor: string[]; idless: number; slots: Slot[] } = { anchor: [], idless: 0, slots: [] };
+const wave: { anchor: string[]; idless: number; slots: Slot[]; project?: string } = { anchor: [], idless: 0, slots: [] };
 
 interface WaveTile {
   index: number;
@@ -1586,8 +1615,8 @@ async function retrySlot(page: Page, slot: Slot, tile: WaveTile): Promise<boolea
 // The submit half: under the page lock, set everything up, press Start generation and claim the new tiles. Returns
 // the finish half, which the queue runs alongside other jobs.
 export async function submitGeneration(job: Job): Promise<Finish> {
-  const mine = await withPage(() => composeAndStart(job));
-  return (onRendered) => finishGeneration(job, mine, onRendered);
+  const { mine, root } = await withPage(() => composeAndStart(job));
+  return (onRendered) => finishGeneration(job, mine, root, onRendered);
 }
 
 // Both halves back to back, for callers that want the files now (an agent batch's one-by-one fallback, a character
@@ -1596,11 +1625,15 @@ export async function runGeneration(job: Job): Promise<string[]> {
   return (await submitGeneration(job))(() => {});
 }
 
-async function composeAndStart(job: Job): Promise<Slot[]> {
+async function composeAndStart(job: Job): Promise<{ mine: Slot[]; root: string }> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
   const s = job.params;
+  const root = projectRoot(page.url());
+  if (!root) throw new Error("No Flow project grid is open.");
+  if (wave.slots.some((slot) => !slot.settled) && wave.project !== root)
+    throw new Error("Another Flow project still has tracked generations. Wait for them or cancel local tracking before submitting here.");
 
   await ensureProjectGrid(page);
   await closeAgentPanel(page);
@@ -1645,6 +1678,7 @@ async function composeAndStart(job: Job): Promise<Slot[]> {
   await scrollToTop(page);
   if (wave.slots.every((slot) => slot.settled)) {
     // A new wave: whatever is in the grid now is old.
+    wave.project = root;
     wave.anchor = await mediaIds(page);
     wave.idless = 0;
     wave.slots = [];
@@ -1678,11 +1712,11 @@ async function composeAndStart(job: Job): Promise<Slot[]> {
   const mine = Array.from({ length: made }, () => ({ job, settled: false }));
   wave.slots.push(...mine);
   job.progress = "rendering in Flow";
-  return mine;
+  return { mine, root };
 }
 
 // The finish half: watch this job's own tiles, retry failures with Flow's Retry, then rename and download each one.
-async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void): Promise<string[]> {
+async function finishGeneration(job: Job, mine: Slot[], root: string, onRendered: () => void): Promise<string[]> {
   const s = job.params;
   const kind = s.type === "image" ? "image" : "video";
   const timeoutMs = s.type === "image" ? INFLIGHT_IMAGE_TIMEOUT_MS : INFLIGHT_VIDEO_TIMEOUT_MS;
@@ -1692,15 +1726,39 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
   let lastReason = "";
   const lost = new Set<Slot>();
   let blindSince = 0;
+  let lastRecovery = 0;
   let lastIds = "";
+  let recoveryError = "";
   try {
     let ready: { slot: Slot; tile: WaveTile }[] = [];
     for (;;) {
-      if (Date.now() > deadline) throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Flow to finish.`);
+      checkTrackingCancelled(job);
+      if (Date.now() > deadline) {
+        job.trackingLost = true;
+        throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Flow to finish. Check the media in Flow before submitting again.`);
+      }
       await sleep(2500);
+      checkTrackingCancelled(job);
       const outcome = await withPage(async (): Promise<"blind" | "wait" | "ready"> => {
-        const page = await getFlowPage();
-        const view = await slotView(page);
+        checkTrackingCancelled(job);
+        let view: Awaited<ReturnType<typeof slotView>>;
+        let page: Page;
+        try {
+          page = await getFlowPage();
+          await restoreTrackingGrid(page, root);
+          view = await slotView(page);
+          if ((!view || blindSince) && Date.now() - lastRecovery >= GRID_RECOVERY_INTERVAL_MS) {
+            lastRecovery = Date.now();
+            job.progress = "recovering project grid";
+            await restoreTrackingGrid(page, root, true);
+            view = await slotView(page);
+          }
+          recoveryError = "";
+        } catch (err) {
+          recoveryError = err instanceof Error ? err.message : String(err);
+          return "blind";
+        }
+        checkTrackingCancelled(job);
         if (!view) return "blind";
         const progress: string[] = [];
         ready = [];
@@ -1717,6 +1775,7 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
                 : " Retrying the same prompt will not change that.";
               throw new Error(`Flow refused this generation on policy grounds: "${tile.reason}" Nothing was charged.${hint}`);
             }
+            checkTrackingCancelled(job);
             if (retriesLeft > 0 && (await retrySlot(page, slot, tile))) {
               retriesLeft--;
               job.progress = "Flow failed, retrying";
@@ -1740,13 +1799,17 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
         lastIds = ids;
         return settled ? "ready" : "wait";
       });
+      checkTrackingCancelled(job);
       if (outcome === "blind") {
         blindSince ||= Date.now();
-        job.progress = "rendering in Flow (the grid does not add up yet)";
+        lastIds = "";
+        job.progress = "recovering project grid (tile tracking unavailable)";
         if (Date.now() - blindSince > BLIND_LIMIT_MS) {
+          job.trackingLost = true;
           throw new Error(
-            "Lost track of which tiles in Flow belong to this job: the grid has tiles the queue did not make (a generation started by hand?) " +
-              "or it would not show its top. The result is probably finished in Flow: use flow_assets and flow_download, and do not re-run it without checking.",
+            "Could not recover the project grid or safely identify this generation after 60 seconds. " +
+              (recoveryError ? recoveryError + " " : "") +
+              "Local tracking stopped; Flow may still finish the video. Inspect flow_assets or use flow_download before submitting again.",
           );
         }
         continue;
@@ -1765,6 +1828,7 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
     const missed: string[] = [];
     const prepared: { label: string; asset: FlowAsset }[] = [];
     await withPage(async () => {
+      await restoreTrackingGrid(await getFlowPage(), root);
       const taken = new Set<string>();
       for (const [i, r] of ready.entries()) {
         const label = ready.length > 1 ? `${s.file_stem}-v${i + 1}` : s.file_stem;
@@ -1783,7 +1847,7 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
         job.progress = "waiting for download";
         files.push(...(await backgroundTileDownload(async () => {
           const page = await getFlowPage();
-          await ensureProjectGrid(page);
+          await restoreTrackingGrid(page, root);
           return { page, target: await findPreparedTile(page, asset) };
         }, join(s.output_dir, label), s.download_quality ?? "original", () => {
           job.progress = s.download_quality === "upscaled" ? "upscaling in Flow" : "downloading";
@@ -1809,7 +1873,7 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
 }
 
 // For scripts/test-slots.mjs, which drives these against a stand-in grid in a throwaway Chrome.
-export const slotInternals = { wave, readWave, slotView, retrySlot, pickTake, openTileMenu, renameTile, scrollUntil };
+export const slotInternals = { wave, readWave, slotView, retrySlot, pickTake, openTileMenu, renameTile, scrollUntil, restoreTrackingGrid, checkTrackingCancelled };
 
 // Which finished tile to download for a slot. A job's takes are interchangeable, and Flow does not keep them in a
 // fixed order: when one take of an x2 image failed, the slot that had been seen finished could point at the failed
@@ -2245,9 +2309,8 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{ 
     c = { ...c, image: portrait };
   }
   const image = c.image!;
+  await ensureProjectGrid(page);
   const projectUrl = page.url();
-  await dismissOverlays(page);
-  await scrollToTop(page);
 
   await openProjectNav(page, "Characters");
   await pause(page, 1500);

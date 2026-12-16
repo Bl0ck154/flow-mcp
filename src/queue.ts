@@ -47,6 +47,10 @@ export interface Job {
   files: string[];
   // Rendering succeeded; retrying the generation would spend credits again.
   rendered?: boolean;
+  // Stop local tracking, not Google's already submitted generation.
+  cancelRequested?: boolean;
+  trackingLost?: boolean;
+  tracking?: boolean;
   attempts: number;
   credits?: number;
   progress?: string;
@@ -124,7 +128,9 @@ export class JobQueue {
 
   async changeProject<T>(change: () => Promise<T>): Promise<T> {
     if (this.changingProject || this.externalDownload || this.list().some((job) => job.status === "queued" || job.status === "running")) {
-      throw new Error("Flow has pending work. Wait for it to finish before starting an exclusive browser operation.");
+      const pending = this.list().filter((job) => job.status === "queued" || job.status === "running");
+      const scenes = pending.map((job) => `${job.params.file_stem} (${job.id}: ${job.progress ?? job.status})`).join(", ");
+      throw new Error(`Flow has pending work${scenes ? `: ${scenes}` : ""}. Wait for it to finish before starting an exclusive browser operation. If a normal generation is stuck, flow_cancel can stop local tracking without deleting its media.`);
     }
     this.changingProject = true;
     try {
@@ -161,7 +167,9 @@ export class JobQueue {
   retry(id: string): Job | undefined {
     if (this.changingProject) throw new Error("Flow is busy with an exclusive browser operation. Wait for it to finish, then retry.");
     const job = this.jobs.get(id);
-    if (job?.status === "failed" && job.rendered) throw new Error("This job already rendered in Flow. Use flow_download to recover its files instead of generating again.");
+    if (job && (job.status === "failed" || job.status === "cancelled") && (job.rendered || job.cancelRequested || job.trackingLost)) {
+      throw new Error("This job already rendered or its tracking was abandoned. Inspect it in Flow or use flow_download; submit a new job explicitly if needed.");
+    }
     if (job && (job.status === "failed" || job.status === "cancelled")) {
       job.status = "queued";
       job.error = undefined;
@@ -177,6 +185,14 @@ export class JobQueue {
       job.status = "cancelled";
       job.finishedAt = new Date().toISOString();
       this.kick();
+    } else if (job?.status === "running") {
+      if (job.cancelRequested) return job;
+      if (!job.tracking || job.rendered) {
+        throw new Error("This job is submitting, downloading, or using an exclusive editor. It cannot safely be abandoned at this stage.");
+      }
+      job.cancelRequested = true;
+      job.progress = "stopping local tracking";
+      job.note = [job.note, "Tracking cancelled by request; Flow may still finish or charge for the submitted generation. No media was deleted."].filter(Boolean).join(" · ");
     }
     return job;
   }
@@ -237,7 +253,10 @@ export class JobQueue {
   }
 
   private settle(job: Job, files: string[] | undefined, err?: unknown): void {
-    if (files) {
+    if (job.cancelRequested) {
+      job.status = "cancelled";
+      job.error = undefined;
+    } else if (files) {
       job.files = files;
       job.status = "done";
       job.error = undefined;
@@ -291,6 +310,7 @@ export class JobQueue {
           continue;
         }
         this.inFlight++;
+        job.tracking = !isExclusive(job.params);
         job.progress ??= "rendering in Flow";
         let released = false;
         const release = () => {
@@ -308,6 +328,7 @@ export class JobQueue {
             (err) => this.settle(job, undefined, err),
           )
           .finally(() => {
+            job.tracking = false;
             release();
             // An exclusive or dependent job may have been waiting for the actual file.
             this.kick();

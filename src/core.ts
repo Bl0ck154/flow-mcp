@@ -437,7 +437,7 @@ export const shapes = {
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes, rendered }: Job) => ({
+export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes, rendered, cancelRequested, trackingLost, tracking }: Job) => ({
   id,
   status,
   project: params.output_dir,
@@ -451,6 +451,9 @@ export const jobView = ({ id, status, params, files, attempts, credits, progress
   error,
   failed_scenes,
   rendered,
+  cancel_requested: cancelRequested,
+  tracking_lost: trackingLost,
+  can_cancel: status === "queued" || (status === "running" && !!tracking && !rendered && !cancelRequested),
 });
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
@@ -623,6 +626,10 @@ export class LocalCore implements Core {
   async cancel({ job_id }: Args<"cancel">) {
     const job = this.queue.cancel(job_id);
     if (!job) throw new Error(`No job with id ${job_id}. Use flow_status to list jobs.`);
+    // Wait briefly for the cooperative watcher to release its slot and finish its cleanup.
+    const deadline = Date.now() + 10_000;
+    while (job.cancelRequested && job.status === "running" && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 200));
     return jobView(job);
   }
 
@@ -633,7 +640,7 @@ export class LocalCore implements Core {
     for (const id of ids) {
       const job = this.queue.get(id);
       const p = job?.params;
-      if (job?.status === "failed" && job.rendered) {
+      if (job && (job.status === "failed" || job.status === "cancelled") && (job.rendered || job.cancelRequested || job.trackingLost)) {
         skipped.push(id);
         continue;
       }
@@ -659,7 +666,7 @@ export class LocalCore implements Core {
       const again = this.queue.retry(id);
       if (again) jobs.push(again);
     }
-    const recovery = skipped.length ? `Jobs ${skipped.join(", ")} already rendered in Flow; use flow_download to recover their files instead of generating again.` : undefined;
+    const recovery = skipped.length ? `Jobs ${skipped.join(", ")} were already submitted to Flow; inspect the media or use flow_download instead of generating again.` : undefined;
     if (!jobs.length) throw new Error(recovery ?? "Nothing to retry: no failed jobs, and no batch with failed images.");
     return { jobs: jobs.map(jobView), ...(recovery ? { note: recovery } : {}) };
   }
