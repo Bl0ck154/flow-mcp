@@ -45,6 +45,8 @@ export interface Job {
   status: JobStatus;
   params: SceneParams;
   files: string[];
+  // Rendering succeeded; retrying the generation would spend credits again.
+  rendered?: boolean;
   attempts: number;
   credits?: number;
   progress?: string;
@@ -59,7 +61,7 @@ export interface Job {
 // A runner either finishes the job itself (edits, extends, continuations, agent batches: they take the Flow tab for
 // themselves) and returns the files, or it only SUBMITS the generation and returns a function that waits for Flow to
 // render it and downloads the result. The queue moves on to the next job as soon as a submit returns.
-export type Finish = () => Promise<string[]>;
+export type Finish = (onRendered: () => void) => Promise<string[]>;
 export type JobRunner = (job: Job) => Promise<string[] | Finish>;
 
 const envSeconds = (name: string, fallback: number) => {
@@ -114,7 +116,7 @@ export class JobQueue {
     return this.changingProject || this.list().some((j) => j.status === "running");
   }
 
-  // Generations submitted to Flow and still rendering or downloading.
+  // Generations submitted to Flow and still rendering (not waiting for downloads).
   get rendering(): { in_flight: number; max_in_flight: number } {
     return { in_flight: this.inFlight, max_in_flight: MAX_INFLIGHT };
   }
@@ -143,6 +145,7 @@ export class JobQueue {
   retry(id: string): Job | undefined {
     if (this.changingProject) throw new Error("Flow is changing projects. Wait for the project tool to finish, then retry.");
     const job = this.jobs.get(id);
+    if (job?.rendered) throw new Error("This job already rendered in Flow. Use flow_download to recover its files instead of generating again.");
     if (job && (job.status === "failed" || job.status === "cancelled")) {
       job.status = "queued";
       job.error = undefined;
@@ -190,7 +193,8 @@ export class JobQueue {
       }
       // An exclusive job waits for everything in Flow to finish, and holds back the jobs behind it so it cannot starve.
       if (isExclusive(job.params)) {
-        return this.inFlight ? { wait: `${this.inFlight} generation(s) still rendering; ${job.params.file_stem} needs the Flow tab to itself` } : { job };
+        const pending = this.list().some((j) => j.status === "running");
+        return pending ? { wait: `Flow has pending renders or downloads; ${job.params.file_stem} needs the Flow tab to itself` } : { job };
       }
       if (this.inFlight >= MAX_INFLIGHT) return { wait: `${this.inFlight} generations rendering in Flow (max ${MAX_INFLIGHT})` };
       return { job };
@@ -269,13 +273,24 @@ export class JobQueue {
         }
         this.inFlight++;
         job.progress ??= "rendering in Flow";
-        result()
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          this.inFlight--;
+          this.kick();
+        };
+        result(() => {
+          job.rendered = true;
+          release();
+        })
           .then(
             (files) => this.settle(job, files),
             (err) => this.settle(job, undefined, err),
           )
           .finally(() => {
-            this.inFlight--;
+            release();
+            // An exclusive or dependent job may have been waiting for the actual file.
             this.kick();
           });
       }
