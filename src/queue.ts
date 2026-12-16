@@ -50,6 +50,7 @@ export interface Job {
   // Stop local tracking, not Google's already submitted generation.
   cancelRequested?: boolean;
   trackingLost?: boolean;
+  tracking?: boolean;
   attempts: number;
   credits?: number;
   progress?: string;
@@ -94,7 +95,6 @@ export class JobQueue {
   private externalDownload = false;
   private exclusiveRunning = false;
   private inFlight = 0;
-  private watching = new Set<string>();
   private lastSubmit = 0;
   private gapMs = 0;
   private wake: (() => void) | null = null;
@@ -168,7 +168,7 @@ export class JobQueue {
     if (this.changingProject) throw new Error("Flow is busy with an exclusive browser operation. Wait for it to finish, then retry.");
     const job = this.jobs.get(id);
     if (job && (job.status === "failed" || job.status === "cancelled") && (job.rendered || job.cancelRequested || job.trackingLost)) {
-      throw new Error("This job was submitted to Flow and may already have rendered. Inspect it in Flow or use flow_download; submit a new job explicitly if needed.");
+      throw new Error("This job already rendered or its tracking was abandoned. Inspect it in Flow or use flow_download; submit a new job explicitly if needed.");
     }
     if (job && (job.status === "failed" || job.status === "cancelled")) {
       job.status = "queued";
@@ -187,7 +187,7 @@ export class JobQueue {
       this.kick();
     } else if (job?.status === "running") {
       if (job.cancelRequested) return job;
-      if (!this.watching.has(id) || job.rendered || isExclusive(job.params)) {
+      if (!job.tracking || job.rendered) {
         throw new Error("This job is submitting, downloading, or using an exclusive editor. It cannot safely be abandoned at this stage.");
       }
       job.cancelRequested = true;
@@ -310,7 +310,7 @@ export class JobQueue {
           continue;
         }
         this.inFlight++;
-        this.watching.add(job.id);
+        job.tracking = !isExclusive(job.params);
         job.progress ??= "rendering in Flow";
         let released = false;
         const release = () => {
@@ -328,7 +328,7 @@ export class JobQueue {
             (err) => this.settle(job, undefined, err),
           )
           .finally(() => {
-            this.watching.delete(job.id);
+            job.tracking = false;
             release();
             // An exclusive or dependent job may have been waiting for the actual file.
             this.kick();
