@@ -1866,6 +1866,33 @@ async function findPreparedTile(page: Page, asset: FlowAsset): Promise<Locator> 
 }
 
 
+// Edit/Extend/Continue own the page while rendering, but no longer need it once the finished
+// video has a stable grid identity and their editor/composer cleanup is complete.
+function deferredUpscale(job: Job, asset: FlowAsset): Finish {
+  return async (onRendered) => {
+    onRendered();
+    job.progress = "waiting for download";
+    return backgroundTileDownload(async () => {
+      const page = await getFlowPage();
+      await ensureProjectGrid(page);
+      return { page, target: await findPreparedTile(page, asset) };
+    }, join(job.params.output_dir, job.params.file_stem), "upscaled", () => {
+      job.progress = "upscaling in Flow";
+    });
+  };
+}
+
+async function prepareFreshVideo(page: Page, mediaId: string, job: Job): Promise<FlowAsset> {
+  const tile = mediaTile(page, mediaId);
+  if (!(await scrollUntil(page, tile))) throw new Error("The generated video could not be located; use flow_download to recover it.");
+  const name = (await tile.getAttribute("aria-label")) ?? "";
+  if (!mediaId.startsWith("title:")) return { name, kind: "video", id: mediaId };
+  const title = `${basename(job.params.output_dir)}-${job.params.file_stem}`;
+  if (!(await renameTile(page, tile, title))) throw new Error(`Could not uniquely rename "${name}" in Flow; use flow_download to recover it.`);
+  job.note = [job.note, `renamed in Flow to ${title}`].filter(Boolean).join(" · ");
+  return { name: title, kind: "video" };
+}
+
 export interface FlowAsset {
   name: string;
   kind: "image" | "video" | "scene";
@@ -2283,7 +2310,7 @@ const EDIT_TIMEOUT_MS = 10 * 60_000;
 
 // Video-to-video edit in Flow's edit view ("make it sunset", "remove the cup"). Flow shows no quote here, so the
 // cost is measured from the balance instead (a 4 s Omni clip cost 20 credits). The result is a new tile.
-export async function runEdit(job: Job): Promise<string[]> {
+export async function runEdit(job: Job): Promise<string[] | Finish> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
@@ -2336,11 +2363,12 @@ export async function runEdit(job: Job): Promise<string[]> {
   await pause(page, 2500);
   await ensureProjectGrid(page);
   const fresh = await waitForNewMedia(page, before, 1, 90_000, undefined, "video");
+  job.rendered = true;
   mkdirSync(s.output_dir, { recursive: true });
-  const saved = await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
   const after = await readCredits(page).catch(() => undefined);
   if (balance !== undefined && after !== undefined) job.credits = balance - after;
-  return saved;
+  if (s.download_quality === "upscaled") return deferredUpscale(job, await prepareFreshVideo(page, fresh[0], job));
+  return downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
 }
 
 // Flow's Extend (mapped and run live 2026-11-24): in the clip's scene editor, the `Add clip` button after the timeline
@@ -2348,7 +2376,7 @@ export async function runEdit(job: Job): Promise<string[]> {
 // "Extend Length" slider (3-10, value = seconds) with a quote. Flow adds the new seconds to the SAME clip and the same
 // grid tile (no new tile), so the finished file is that tile downloaded again: 3 s + 3 s came back as one 6.0 s clip
 // with a seamless join. Escape with no menu open leaves the editor, so popovers are closed by clicking their trigger.
-export async function runExtend(job: Job): Promise<string[]> {
+export async function runExtend(job: Job): Promise<string[] | Finish> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
@@ -2459,7 +2487,16 @@ export async function runExtend(job: Job): Promise<string[]> {
 
   await page.getByRole("button", { name: "Back button to go to previous page" }).click();
   await pause(page, 2500);
+  job.rendered = true;
   mkdirSync(s.output_dir, { recursive: true });
+  if (s.download_quality === "upscaled") {
+    await ensureProjectGrid(page);
+    const asset = (await scanGrid(page, (items) => items.some((item) => item.name === found.name))).find((item) => item.name === found.name);
+    if (!asset || asset.kind !== "video") throw new Error("The extended video could not be located; use flow_download to recover it.");
+    if ((!asset.id || asset.id.startsWith("title:")) && (await countTitled(page, asset.name)) > 1)
+      throw new Error("Multiple videos share the extended clip's title; rename the correct one in Flow and download it.");
+    return deferredUpscale(job, asset);
+  }
   return downloadAsset(found.name, join(s.output_dir, s.file_stem), s.download_quality ?? "original");
 }
 
@@ -2766,7 +2803,7 @@ async function agentRound(
 // Flow's composer offers Frames OR Ingredients, never both, but agent mode does both, and this is the route the user
 // demonstrated: save the clip's last frame, Animate that image (which switches Flow into agent mode by itself), then
 // add the avatar or character as a second chip. Verified step by step against the live UI on 2026-09-20.
-export async function runContinue(job: Job): Promise<string[]> {
+export async function runContinue(job: Job): Promise<string[] | Finish> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
@@ -2859,12 +2896,13 @@ export async function runContinue(job: Job): Promise<string[]> {
     }
 
     const fresh = await waitForNewMedia(page, before, 1, VIDEO_TIMEOUT_MS, job, "video");
+    job.rendered = true;
     job.progress = undefined;
     mkdirSync(s.output_dir, { recursive: true });
-    const saved = await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
     const after = await readCredits(page).catch(() => undefined);
     if (balance !== undefined && after !== undefined) job.credits = balance - after;
-    return saved;
+    if (s.download_quality === "upscaled") return deferredUpscale(job, await prepareFreshVideo(page, fresh[0], job));
+    return await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
   } finally {
     // Leave the composer the way the rest of the driver expects to find it. Order matters: the session panel has to go
     // first and the grid has to be back, otherwise the toggles below are clicking at something that is not there.
