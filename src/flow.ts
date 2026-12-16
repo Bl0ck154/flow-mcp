@@ -1314,6 +1314,12 @@ async function startTileDownload(page: Page, target: Locator, quality: DownloadQ
   return before;
 }
 
+async function finishTileDownload(page: Page, before: Set<string>, targetStem: string, quality: DownloadQuality): Promise<string[]> {
+  const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000)
+    .catch((err) => { uncertainDownload = true; throw err; });
+  return saveTileDownload(file, targetStem);
+}
+
 function saveTileDownload(file: string, targetStem: string): string[] {
   const kind = extensionOf(file);
   if (kind === ".zip") return unpackTakes(file, targetStem);
@@ -1329,8 +1335,7 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
     try {
       const tile = await resolve();
       const before = await startTileDownload(page, tile, quality);
-      const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000).catch((err) => { uncertainDownload = true; throw err; });
-      const saved = saveTileDownload(file, targetStem);
+      const saved = await finishTileDownload(page, before, targetStem, quality);
       await page.keyboard.press("Escape");
       await scrollToTop(page);
       return saved;
@@ -1727,26 +1732,38 @@ async function finishGeneration(job: Job, mine: Slot[], onRendered: () => void):
       throw new Error(`Flow failed this generation ${failures} time(s) ("${lastReason || "Sorry, this image/video failed to generate"}"). Nothing was charged. Try again later or reword the prompt.`);
     }
 
-    // Rendering no longer consumes a generation slot while the files are being fetched.
-    onRendered();
-    job.progress = "waiting for download";
-    // Each take stands on its own: one that will not download no longer throws away the ones that did.
-    mkdirSync(s.output_dir, { recursive: true });
+    // Resolve every finished tile before releasing the wave: a slow upscale must not keep an old slot
+    // pinned in the virtualised grid while new generations push it out of view.
+    job.rendered = true;
     const files: string[] = [];
     const missed: string[] = [];
-    const taken = new Set<string>();
-    for (const [i, r] of ready.entries()) {
-      const label = ready.length > 1 ? `${s.file_stem}-v${i + 1}` : s.file_stem;
+    const prepared: { label: string; asset: FlowAsset }[] = [];
+    await withPage(async () => {
+      const taken = new Set<string>();
+      for (const [i, r] of ready.entries()) {
+        const label = ready.length > 1 ? `${s.file_stem}-v${i + 1}` : s.file_stem;
+        try {
+          prepared.push({ label, asset: await prepareDownloadSlot(job, r, mine, taken, label, `${job.id}-${i}`) });
+        } catch (err) {
+          missed.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      for (const slot of mine) slot.settled = true;
+    });
+    onRendered();
+    mkdirSync(s.output_dir, { recursive: true });
+    for (const { label, asset } of prepared) {
       try {
         job.progress = "waiting for download";
         files.push(...(await withDownload(async () => {
-          assertDownloadSafe();
-          // Resolve and rename the take under the page lock; only the click needs the browser.
-          const pending = await withPage(() => downloadSlot(job, r, mine, taken, label, `${job.id}-${i}`));
+          const pending = await withPage(async () => {
+            const page = await getFlowPage();
+            await ensureProjectGrid(page);
+            const target = await findPreparedTile(page, asset);
+            return { page, before: await startTileDownload(page, target, s.download_quality ?? "original") };
+          });
           job.progress = s.download_quality === "upscaled" ? "upscaling in Flow" : "downloading";
-          const file = await waitForDownloadedFile(pending.page, pending.before, s.download_quality === "upscaled" ? 600_000 : 180_000)
-            .catch((err) => { uncertainDownload = true; throw err; });
-          return saveTileDownload(file, join(s.output_dir, label));
+          return finishTileDownload(pending.page, pending.before, join(s.output_dir, label), s.download_quality ?? "original");
         })));
       } catch (err) {
         missed.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1799,72 +1816,40 @@ async function scrollUntil(page: Page, target: Locator): Promise<boolean> {
   return false;
 }
 
-// Renames the take's finished tile to <project>-<stem> and downloads it. Flow names clips itself and reuses those
-// names, so two takes of one scene come back identically titled and neither can be found by name afterwards; our own
-// name makes every later lookup (download, continue, assemble) unambiguous. Best effort: a failed rename must not lose
-// the clip, and when the queue's own route fails the take is looked up the way flow_download does it (by media id, or
-// by title), which is what always worked by hand.
-async function downloadSlot(
+// Assign a durable identity while the slot still belongs to the current wave. Never use a stale
+// title prefix to guess which of two videos is ours after the grid has moved on.
+async function prepareDownloadSlot(
   job: Job,
   seen: { slot: Slot; tile: WaveTile },
   mine: Slot[],
   taken: Set<string>,
   label: string,
   tag: string,
-): Promise<{ page: Page; before: Set<string> }> {
+): Promise<FlowAsset> {
   const page = await getFlowPage();
-  const s = job.params;
-  const kind = s.type === "image" ? "image" : "video";
-  const quality = s.download_quality ?? "original";
-  const newTitle = `${basename(s.output_dir)}-${label}`;
-  let known = seen.tile;
-  let renamed = false;
-  let firstError: unknown;
-  try {
-    const tile = pickTake(await slotView(page), mine, seen.slot, kind, taken);
-    if (tile) {
-      known = tile;
-      const tagged = await tagTile(page, tile, tag);
-      renamed = await renameTile(page, tagged, newTitle).catch(() => false);
-      if (renamed) job.note = [job.note, `renamed in Flow to ${newTitle}`].filter(Boolean).join(" · ");
-      // A video at rest has no media id, so it is tracked by its title - which the rename just changed.
-      const handle = renamed && tile.id!.startsWith("title:") ? `title:${newTitle}` : tile.id!;
-      taken.add(handle);
-      // A tile that has just finished rendering is still settling and the grid re-renders around it, so give it a moment.
-      await scrollToTop(page);
-      await pause(page, 2500);
-      const byHandle = tileByIdOrTitle(page, handle, renamed ? newTitle : undefined);
-      // An image's media id is exact; a video's title might be shared with another take, so the marked element wins.
-      const resolve: TileResolver = handle.startsWith("title:")
-        ? async () => ((await tagged.count()) ? tagged : byHandle())
-        : async () => byHandle().catch(async () => ((await tagged.count()) ? tagged : byHandle()));
-      try {
-        return { page, before: await startTileDownload(page, await resolve(), quality) };
-      } catch (err) {
-        if (uncertainDownload || /failed in Flow|Requested upscale/.test(String(err))) throw err;
-        firstError = err;
-      }
-    } else if (known.id) taken.add(known.id);
-
-    // flow_download's route: find the take again from the top of the grid, by media id (images) or title (videos).
-    const title = (renamed ? newTitle : known.label).replace(/…$/, "").trim();
-    const target =
-      known.id && !known.id.startsWith("title:")
-        ? mediaTile(page, known.id)
-        : page.locator(`flow-grid-tile-container[aria-label^="${title.replace(/"/g, '\\"')}"]:has([src])`).first();
-    await ensureProjectGrid(page);
-    await dismissOverlays(page);
-    if (!title && !(known.id && !known.id.startsWith("title:"))) throw firstError ?? new Error("The finished take has no title or id to look it up by.");
-    if (!(await scrollUntil(page, target))) throw firstError ?? new Error(`"${title}" is not in Flow's grid any more.`);
-    try {
-      return { page, before: await startTileDownload(page, target, quality) };
-    } catch (err) {
-      const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
-      throw new Error(firstError ? `${why(firstError)}; looked up again by ${title ? `title "${title}"` : "media id"}: ${why(err)}` : why(err));
-    }
-  } finally {
-    await scrollToTop(page).catch(() => undefined);
+  const kind = job.params.type === "image" ? "image" : "video";
+  const tile = pickTake(await slotView(page), mine, seen.slot, kind, taken);
+  if (!tile) throw new Error("Could not identify the finished take in the grid; recover it with flow_download.");
+  const newTitle = `${basename(job.params.output_dir)}-${label}`;
+  const tagged = await tagTile(page, tile, tag);
+  const renamed = await renameTile(page, tagged, newTitle).catch(() => false);
+  const id = tile.id!.startsWith("title:") ? undefined : tile.id;
+  const name = renamed ? newTitle : tile.label;
+  taken.add(renamed && !id ? `title:${newTitle}` : tile.id!);
+  if (renamed) job.note = [job.note, `renamed in Flow to ${newTitle}`].filter(Boolean).join(" · ");
+  if (!id && !renamed) {
+    throw new Error(`Could not uniquely rename "${name}" in Flow; recover it with flow_download instead of guessing its identity.`);
   }
+  return { name, kind, id };
+}
+
+async function findPreparedTile(page: Page, asset: FlowAsset): Promise<Locator> {
+  // Prefer a real media id. For videos with no id, use the exact title assigned above.
+  const target = asset.id && !asset.id.startsWith("title:")
+    ? mediaTile(page, asset.id)
+    : tileOf(page, asset);
+  if (!(await scrollUntil(page, target))) throw new Error(`"${asset.name}" is not in Flow's grid any more. Use flow_download to recover it.`);
+  return target;
 }
 
 
