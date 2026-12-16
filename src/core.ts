@@ -437,7 +437,7 @@ export const shapes = {
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes }: Job) => ({
+export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes, rendered }: Job) => ({
   id,
   status,
   project: params.output_dir,
@@ -450,6 +450,7 @@ export const jobView = ({ id, status, params, files, attempts, credits, progress
   note,
   error,
   failed_scenes,
+  rendered,
 });
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
@@ -504,8 +505,6 @@ export const VOICES = [
   { name: "Gacrux", description: "female, mature, mid pitch" },
   { name: "Iapetus", description: "male, clear, mid-low pitch" },
 ];
-
-const BUSY = "A generation is running in the Flow tab. Wait for it to finish (flow_wait), then retry.";
 
 export class LocalCore implements Core {
   private queue: JobQueue = new JobQueue(async (job) => {
@@ -630,9 +629,14 @@ export class LocalCore implements Core {
   async retry({ job_ids }: Args<"retry">) {
     const ids = job_ids ?? this.queue.list().filter((j) => j.status === "failed" || j.failed_scenes?.length).map((j) => j.id);
     const jobs: Job[] = [];
+    const skipped: string[] = [];
     for (const id of ids) {
       const job = this.queue.get(id);
       const p = job?.params;
+      if (job?.status === "failed" && job.rendered) {
+        skipped.push(id);
+        continue;
+      }
       if (job?.failed_scenes?.length && p?.agent_scenes && job.status === "done") {
         // A batch that finished with some images still failed: make just those again, under their own scene numbers,
         // instead of re-running the whole batch. The list moves to the new job, so it is never retried twice.
@@ -655,32 +659,34 @@ export class LocalCore implements Core {
       const again = this.queue.retry(id);
       if (again) jobs.push(again);
     }
-    if (!jobs.length) throw new Error("Nothing to retry: no failed jobs, and no batch with failed images.");
-    return { jobs: jobs.map(jobView) };
+    const recovery = skipped.length ? `Jobs ${skipped.join(", ")} already rendered in Flow; use flow_download to recover their files instead of generating again.` : undefined;
+    if (!jobs.length) throw new Error(recovery ?? "Nothing to retry: no failed jobs, and no batch with failed images.");
+    return { jobs: jobs.map(jobView), ...(recovery ? { note: recovery } : {}) };
   }
 
   async assets({ kind }: Args<"assets">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listAssets()).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
+    return (await this.queue.changeProject(() => listAssets())).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
   }
 
   async download({ project, assets, quality, collection }: Args<"download">) {
-    if (this.queue.busy) throw new Error(BUSY);
     if (!assets.length && !collection) throw new Error("Name the assets to download, or a collection.");
-    const dir = projectDir(project);
-    mkdirSync(dir, { recursive: true });
-    const files: string[] = collection ? await downloadCollection(collection, dir) : [];
-    // Numbering from 1 every call overwrote clips fetched earlier - it destroyed a finished shot once. Carry on from
-    // the highest clip-NN already on disk instead.
-    let next = Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^clip-(\d+)/)?.[1] ?? 0))) + 1;
-    for (const name of assets) {
-      try {
-        files.push(...(await downloadAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
-      } catch (err) {
-        throw new Error(`${err instanceof Error ? err.message : err} (downloaded so far: ${files.length})`);
+    const work = async () => {
+      const dir = projectDir(project);
+      mkdirSync(dir, { recursive: true });
+      const files: string[] = collection ? await downloadCollection(collection, dir) : [];
+      // Numbering from 1 every call overwrote clips fetched earlier. Carry on from the highest saved clip.
+      let next = Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^clip-(\d+)/)?.[1] ?? 0))) + 1;
+      for (const name of assets) {
+        try {
+          files.push(...(await downloadAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
+        } catch (err) {
+          throw new Error(`${err instanceof Error ? err.message : err} (downloaded so far: ${files.length})`);
+        }
       }
-    }
-    return { dir, files };
+      return { dir, files };
+    };
+    // Collection export changes the view; tile downloads only hold the page for the click.
+    return collection ? this.queue.changeProject(work) : this.queue.backgroundDownload(work);
   }
 
   async assemble({ project, voice_lines, ...rest }: Args<"assemble">) {
@@ -814,8 +820,7 @@ export class LocalCore implements Core {
   }
 
   async trash({ name }: Args<"trash">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return trashAsset(name);
+    return this.queue.changeProject(() => trashAsset(name));
   }
 
   async new_project({ title }: Args<"new_project">) {
@@ -825,8 +830,7 @@ export class LocalCore implements Core {
 
   async profile({ name }: Args<"profile">) {
     if (!name) return { active: activeProfile(), profiles: listProfiles() };
-    if (this.queue.busy) throw new Error(BUSY);
-    const r = await switchProfile(name);
+    const r = await this.queue.changeProject(() => switchProfile(name));
     return {
       ...r,
       note: r.new_profile
@@ -842,9 +846,8 @@ export class LocalCore implements Core {
   }
 
   async character(a: Args<"character">) {
-    if (this.queue.busy) throw new Error(BUSY);
     if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
-    const made = await createCharacter(a);
+    const made = await this.queue.changeProject(() => createCharacter(a));
     // Every scene quotes the saved description in its character lock, so a character made from a picture must not
     // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
     // a mustard sweater, when the new picture showed loose hair and a grey tee).
@@ -855,8 +858,7 @@ export class LocalCore implements Core {
   }
 
   async character_edit({ name, change, look }: Args<"character_edit">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const out = await editCharacter(name, change);
+    const out = await this.queue.changeProject(() => editCharacter(name, change));
     // Every scene that references the character quotes this description in its character lock, so it has to describe
     // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
     if (look) rememberCharacter(name, look);
@@ -865,8 +867,7 @@ export class LocalCore implements Core {
   }
 
   async characters() {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listCharacters()).map((name) => ({ name, use_as: `asset:${name}` }));
+    return (await this.queue.changeProject(() => listCharacters())).map((name) => ({ name, use_as: `asset:${name}` }));
   }
 
   // Panel only: deliberately NOT registered as an MCP tool, so a key typed into Flow Studio never reaches Claude.

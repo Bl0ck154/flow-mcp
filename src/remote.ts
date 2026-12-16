@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { request } from "node:http";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { HOME_DIR } from "./chrome.js";
 import { captionPreviewHere, captionSetupHere, captionsHere, narrateHere, presenterHere, transcribeHere, voicesHere, type Core } from "./core.js";
@@ -57,13 +58,39 @@ async function call(method: string, args: unknown): Promise<unknown> {
   return data;
 }
 
+// A tile upscale may take ten minutes before the owner can return its file path. Node fetch's
+// default response-header timeout is shorter. This local request stays attached until the owner settles it.
+function callDownload(args: unknown): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(args ?? {});
+    const req = request({
+      hostname: "127.0.0.1", port: PORT, path: "/api/download", method: "POST",
+      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), "x-flow-token": readFileSync(TOKEN_FILE, "utf8").trim() },
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", reject);
+      res.on("aborted", () => reject(new Error("Flow owner disconnected during the download; check its output folder before retrying.")));
+      res.on("end", () => {
+        try {
+          const data = JSON.parse(Buffer.concat(chunks).toString()) as { error?: string };
+          if ((res.statusCode ?? 500) >= 400) reject(new Error(data.error ?? `flow-mcp owner process answered ${res.statusCode}`));
+          else resolve(data);
+        } catch (err) { reject(err); }
+      });
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 export class RemoteCore implements Core {
   status = (a: unknown) => call("status", a);
   generate = (a: unknown) => call("generate", stageFiles(a));
   cancel = (a: unknown) => call("cancel", a);
   retry = (a: unknown) => call("retry", a);
   assets = (a: unknown) => call("assets", a);
-  download = (a: unknown) => call("download", a);
+  download = callDownload;
   assemble = (a: unknown) => call("assemble", a);
   techniques = (a: unknown) => call("techniques", a);
   // Run here, not in the owner: they never touch Chrome, and the owner may be running older code.

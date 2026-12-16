@@ -35,7 +35,7 @@ const WAIT_MS = Math.max(5_000, PATIENCE_MS - 5_000);
 type Task = { task_id: string; tool: string; started: string; status: "running" | "done" | "failed"; result?: unknown; error?: string };
 const tasks = new Map<string, Task>();
 
-const patient = async (tool: string, work: Promise<unknown>): Promise<unknown> => {
+const patient = async (tool: string, work: Promise<unknown>, patienceMs = PATIENCE_MS): Promise<unknown> => {
   const task: Task = { task_id: `task-${randomUUID().slice(0, 8)}`, tool, started: new Date().toISOString(), status: "running" };
   const settled = work.then(
     (result) => {
@@ -48,7 +48,7 @@ const patient = async (tool: string, work: Promise<unknown>): Promise<unknown> =
     },
   );
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<"late">((r) => (timer = setTimeout(() => r("late"), PATIENCE_MS)));
+  const late = new Promise<"late">((r) => (timer = setTimeout(() => r("late"), patienceMs)));
   const first = await Promise.race([settled.then(() => "settled" as const), late]);
   clearTimeout(timer);
   if (first === "settled") return work;
@@ -158,11 +158,11 @@ server.registerTool(
   {
     title: "Download existing project media",
     description:
-      "Download media that already exists in the Flow project, without regenerating it (no credits, including 1080p/2K upscales). Matches by the start of the title. `collection` fetches a whole Flow collection as ONE ZIP (originals, each under its own title): agent image batches put their images in a collection named <folder>-<job id> and download it that way.",
+      "Download media that already exists in the Flow project, without regenerating it (no credits, including 1080p/2K upscales). Matches by the start of the title. Upscales return a task id without waiting for the file; collect it with flow_wait. `collection` fetches a whole Flow collection as ONE ZIP (originals, each under its own title): agent image batches put their images in a collection named <folder>-<job id> and download it that way.",
     inputSchema: shapes.download,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
-  (args) => reply(patient("flow_download", core.download(args))),
+  (args) => reply(patient("flow_download", core.download(args), args.quality === "upscaled" ? 0 : PATIENCE_MS)),
 );
 
 server.registerTool(
