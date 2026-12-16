@@ -55,5 +55,5 @@ test("stopping an ordinary stuck watcher releases exclusive operations without p
   assert.equal(job.status, "cancelled");
   assert.equal(queue.rendering.in_flight, 0);
   assert.equal(await queue.changeProject(async () => "character created"), "character created");
-  assert.throws(() => queue.retry(job.id), /already have rendered/);
+  assert.throws(() => queue.retry(job.id), /tracking was abandoned/);
 });
