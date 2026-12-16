@@ -437,7 +437,7 @@ export const shapes = {
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes }: Job) => ({
+export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes, rendered }: Job) => ({
   id,
   status,
   project: params.output_dir,
@@ -450,6 +450,7 @@ export const jobView = ({ id, status, params, files, attempts, credits, progress
   note,
   error,
   failed_scenes,
+  rendered,
 });
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
@@ -628,9 +629,14 @@ export class LocalCore implements Core {
   async retry({ job_ids }: Args<"retry">) {
     const ids = job_ids ?? this.queue.list().filter((j) => j.status === "failed" || j.failed_scenes?.length).map((j) => j.id);
     const jobs: Job[] = [];
+    const skipped: string[] = [];
     for (const id of ids) {
       const job = this.queue.get(id);
       const p = job?.params;
+      if (job?.status === "failed" && job.rendered) {
+        skipped.push(id);
+        continue;
+      }
       if (job?.failed_scenes?.length && p?.agent_scenes && job.status === "done") {
         // A batch that finished with some images still failed: make just those again, under their own scene numbers,
         // instead of re-running the whole batch. The list moves to the new job, so it is never retried twice.
@@ -653,8 +659,9 @@ export class LocalCore implements Core {
       const again = this.queue.retry(id);
       if (again) jobs.push(again);
     }
-    if (!jobs.length) throw new Error("Nothing to retry: no failed jobs, and no batch with failed images.");
-    return { jobs: jobs.map(jobView) };
+    const recovery = skipped.length ? `Jobs ${skipped.join(", ")} already rendered in Flow; use flow_download to recover their files instead of generating again.` : undefined;
+    if (!jobs.length) throw new Error(recovery ?? "Nothing to retry: no failed jobs, and no batch with failed images.");
+    return { jobs: jobs.map(jobView), ...(recovery ? { note: recovery } : {}) };
   }
 
   async assets({ kind }: Args<"assets">) {

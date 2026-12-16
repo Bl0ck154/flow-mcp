@@ -72,7 +72,7 @@ test("an exclusive video job can defer its upscale and release the generation sl
   await until(() => edit.status === "done");
 });
 
-test("file waits release page lock, serialize downloads and recover from errors", async () => {
+test("file waits release page lock and the serial lock survives a rejected finish", async () => {
   const firstStarted = deferred(), firstFile = deferred();
   const events = [];
   const first = splitDownload(async () => { events.push("start1"); return 1; }, async () => {
