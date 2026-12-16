@@ -89,6 +89,7 @@ export class JobQueue {
   private jobs = new Map<string, Job>();
   private working = false;
   private changingProject = false;
+  private externalDownload = false;
   private inFlight = 0;
   private lastSubmit = 0;
   private gapMs = 0;
@@ -113,7 +114,7 @@ export class JobQueue {
   }
 
   get busy(): boolean {
-    return this.changingProject || this.list().some((j) => j.status === "running");
+    return this.changingProject || this.externalDownload || this.list().some((j) => j.status === "running");
   }
 
   // Generations submitted to Flow and still rendering (not waiting for downloads).
@@ -122,7 +123,7 @@ export class JobQueue {
   }
 
   async changeProject<T>(change: () => Promise<T>): Promise<T> {
-    if (this.changingProject || this.list().some((job) => job.status === "queued" || job.status === "running")) {
+    if (this.changingProject || this.externalDownload || this.list().some((job) => job.status === "queued" || job.status === "running")) {
       throw new Error("Flow has pending work. Wait for it to finish before changing projects.");
     }
     this.changingProject = true;
@@ -130,6 +131,21 @@ export class JobQueue {
       return await change();
     } finally {
       this.changingProject = false;
+    }
+  }
+
+  // One explicit download may run alongside ordinary generations. It shares the download lock in flow.ts.
+  // Project/profile switches and jobs which leave the grid still need all downloads to finish first.
+  async backgroundDownload<T>(download: () => Promise<T>): Promise<T> {
+    if (this.changingProject || this.externalDownload || this.list().some((j) => j.status === "running" && isExclusive(j.params) && !j.rendered)) {
+      throw new Error("Flow has an exclusive operation or another explicit download running. Wait for it to finish, then retry.");
+    }
+    this.externalDownload = true;
+    try {
+      return await download();
+    } finally {
+      this.externalDownload = false;
+      this.kick();
     }
   }
 
@@ -145,7 +161,7 @@ export class JobQueue {
   retry(id: string): Job | undefined {
     if (this.changingProject) throw new Error("Flow is changing projects. Wait for the project tool to finish, then retry.");
     const job = this.jobs.get(id);
-    if (job?.rendered) throw new Error("This job already rendered in Flow. Use flow_download to recover its files instead of generating again.");
+    if (job?.status === "failed" && job.rendered) throw new Error("This job already rendered in Flow. Use flow_download to recover its files instead of generating again.");
     if (job && (job.status === "failed" || job.status === "cancelled")) {
       job.status = "queued";
       job.error = undefined;
@@ -193,7 +209,7 @@ export class JobQueue {
       }
       // An exclusive job waits for everything in Flow to finish, and holds back the jobs behind it so it cannot starve.
       if (isExclusive(job.params)) {
-        const pending = this.list().some((j) => j.status === "running");
+        const pending = this.externalDownload || this.list().some((j) => j.status === "running");
         return pending ? { wait: `Flow has pending renders or downloads; ${job.params.file_stem} needs the Flow tab to itself` } : { job };
       }
       if (this.inFlight >= MAX_INFLIGHT) return { wait: `${this.inFlight} generations rendering in Flow (max ${MAX_INFLIGHT})` };
