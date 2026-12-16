@@ -879,6 +879,10 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
 // Flow reveals a tile's controls on a genuine pointer move, so the mouse is driven to the tile itself.
 async function hoverTile(page: Page, tile: Locator, settleMs = 900): Promise<void> {
   await tile.scrollIntoViewIfNeeded();
+  // The 2026-12 composer floats over the bottom of the grid, so a tile that is merely "in view" can sit under it
+  // and every click lands on the prompt box. Centre the tile in its scroller first.
+  await tile.evaluate((el) => el.scrollIntoView({ block: "center" })).catch(() => {});
+  await pause(page, 300);
   const box = await tile.boundingBox();
   if (box) {
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
@@ -1259,7 +1263,12 @@ async function openTileMenu(page: Page, tile: Locator, item: "Download" | "Renam
     await hoverTile(page, tile, 250);
     const more = tile.getByRole("button", { name: UI_NAMES.moreOptions });
     if (await more.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) await more.click({ timeout: 5000 });
-    else await tile.click({ button: "right", timeout: 5000 });
+    else {
+      const box = await tile.boundingBox();
+      // Upper part of the tile: below the composer is the one place a click is guaranteed to miss.
+      if (box) await page.mouse.click(box.x + box.width / 2, box.y + box.height * 0.3, { button: "right" });
+      else await tile.click({ button: "right", timeout: 5000 });
+    }
     if (await entry.waitFor({ state: "visible", timeout: 6000 }).then(() => true, () => false)) return entry;
     // Saying what Flow actually offered turns "locator timed out" into something that explains itself next time.
     offered = await page
@@ -1383,9 +1392,17 @@ async function clickProjectNav(page: Page, item: string): Promise<boolean> {
     .locator("button, a")
     .filter({ hasText: new RegExp(`${item}\\s*$`) })
     .first();
-  if (!(await button.isVisible().catch(() => false))) return false;
-  await button.click({ timeout: 5000 });
-  await leaveSideMenu(page);
+  if (await button.isVisible().catch(() => false)) {
+    await button.click({ timeout: 5000 });
+    await leaveSideMenu(page);
+    return true;
+  }
+  // Flow's 2026-12 redesign moved All media, Images, Videos, Characters and Scenes out of the left menu (now only
+  // Library, Tools and Trash) into an icon bar at the top, a "Media filters" group whose buttons carry the same names
+  // as aria-labels.
+  const filter = page.getByRole("group", { name: "Media filters" }).getByRole("button", { name: item, exact: true }).first();
+  if (!(await filter.isVisible().catch(() => false))) return false;
+  await filter.click({ timeout: 5000 });
   return true;
 }
 
@@ -1674,6 +1691,10 @@ async function composeAndStart(job: Job): Promise<{ mine: Slot[]; root: string }
 
   await typePrompt(page, s.prompt);
   const start = page.getByRole("button", { name: UI_NAMES.startGeneration });
+  // Out of credits, Flow swaps Start generation for a warning button, so the check below would just time out.
+  if (!(await start.count()) && (await page.getByRole("button", { name: /credits|кредит/i }).count())) {
+    throw new Error("Flow has not enough credits on this account for these settings. Nothing was generated.");
+  }
   if (!(await start.isEnabled())) throw new Error("Flow's Start generation button is disabled; the prompt or inputs were not accepted.");
   await scrollToTop(page);
   if (wave.slots.every((slot) => slot.settled)) {
@@ -1920,7 +1941,17 @@ async function prepareDownloadSlot(
   const id = tile.id!.startsWith("title:") ? undefined : tile.id;
   const newTitle = `${basename(job.params.output_dir)}-${label}${id ? "" : `-${job.id}`}`;
   const tagged = await tagTile(page, tile, tag);
-  const renamed = await renameTile(page, tagged, newTitle).catch(() => false);
+  let renamed = await renameTile(page, tagged, newTitle).catch(() => false);
+  // Seen 2026-12-16 on acc3: a fresh tile sometimes refuses the first rename, and the same rename by hand a minute
+  // later works. One more try after the grid settles saves a manual recovery.
+  if (!renamed) {
+    // Angular can re-render the grid between tagging and the menu click, dropping our data-fm-slot mark, so the
+    // take is looked up and tagged afresh before the second try.
+    await pause(page, 2500);
+    const again = pickTake(await slotView(page), mine, seen.slot, kind, taken);
+    const retagged = again && again.id === tile.id ? await tagTile(page, again, `${tag}-2`) : tagged;
+    renamed = await renameTile(page, retagged, newTitle).catch(() => false);
+  }
   const name = renamed ? newTitle : tile.label;
   taken.add(renamed && !id ? `title:${newTitle}` : tile.id!);
   if (renamed) job.note = [job.note, `renamed in Flow to ${newTitle}`].filter(Boolean).join(" · ");
@@ -2342,6 +2373,10 @@ export async function createCharacter(c: CharacterParams, job?: Job): Promise<{ 
     await page.getByRole("button", { name: UI_NAMES.upload }).click();
     await (await chooser).setFiles(image);
   }
+  // A new account asks once, on its first upload, to confirm the rights to the image ("Rights to use this image").
+  // The user agreed to accept it whenever Flow asks (2026-12-16).
+  const rights = page.getByRole("dialog").filter({ hasText: /Rights to use this image/i }).getByRole("button", { name: "I agree" });
+  if (await rights.waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false)) await rights.click();
   await page.waitForURL(/\/character\/[0-9a-f-]{36}/, { timeout: 90_000 });
   const url = page.url();
 

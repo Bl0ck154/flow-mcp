@@ -79,6 +79,10 @@ export async function newPolicyRefusal(page: Page, known: string[], idScript: st
 export async function completeAssetSelection(page: Page, list: Locator, option: Locator): Promise<void> {
   const attached = page.getByRole("button", { name: UI_NAMES.attachedIngredient });
   const attachedBefore = await attached.count();
+  // The 2026-12 composer shows an attached frame as a thumbnail in the prompt box, not as an "Ingredient" button.
+  const thumbs = page.locator("flow-prompt-box img");
+  const thumbsBefore = await thumbs.count();
+  const attachedNow = async () => (await attached.count()) > attachedBefore || (await thumbs.count()) > thumbsBefore;
   await option.click();
   const add = page.getByRole("button", { name: UI_NAMES.addToPrompt });
   // Older frame pickers attached immediately. The current picker first previews,
@@ -89,12 +93,26 @@ export async function completeAssetSelection(page: Page, list: Locator, option: 
   ]).catch(() => { throw new Error("Flow did not show attachment confirmation or close the asset picker; nothing was generated."); });
   if (await list.isVisible()) {
     try {
-      await add.click({ timeout: 5000 });
+      // Flow re-renders the picker's preview pane while it loads the asset, so the confirm button is detached and
+      // re-created several times; a plain click then waits out its timeout on a node that keeps vanishing
+      // (2026-12-16, every first_frame on the new UI). Try a normal click, then a forced one, then a DOM click on
+      // whatever button is current.
+      let done = await add.click({ timeout: 4000 }).then(() => true, () => false);
+      for (let attempt = 0; !done && attempt < 4; attempt++) {
+        await page.waitForTimeout(400);
+        if (!(await list.isVisible().catch(() => false))) throw new Error("The asset picker closed before Add to prompt was clicked.");
+        done = await add.first().click({ force: true, timeout: 2000 }).then(() => true, () => false);
+        if (!done) done = await add.first().dispatchEvent("click", undefined, { timeout: 2000 }).then(() => true, () => false);
+      }
+      if (!done) throw new Error("Flow's Add to prompt button kept vanishing before it could be clicked.");
     } catch (error) {
       // Selection can auto-attach between the visibility check and the click.
       // A closed picker alone is insufficient: require a new attachment indicator.
       const closed = await list.waitFor({ state: "hidden", timeout: 1500 }).then(() => true, () => false);
-      if (!closed || (await attached.count()) <= attachedBefore) throw error;
+      if (!closed) throw error;
+      let ok = await attachedNow();
+      for (let i = 0; !ok && i < 6; i++) { await page.waitForTimeout(500); ok = await attachedNow(); }
+      if (!ok) throw error;
     }
   }
   await list.waitFor({ state: "hidden", timeout: 10000 });
