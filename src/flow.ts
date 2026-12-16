@@ -870,7 +870,6 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
       stable = { path, size };
     }
   }
-  uncertainDownload = true;
   throw new Error("Flow started the download but no file arrived in either the tool's folder or ~/Downloads.");
 }
 
@@ -1082,6 +1081,7 @@ async function downloadOpenCollection(page: Page, timeoutMs: number): Promise<st
   }
   await item.click();
   const zip = await waitForDownloadedFile(page, before, timeoutMs).catch(() => {
+    uncertainDownload = true;
     throw new CollectionError("Flow was asked for the collection's ZIP but no file arrived.");
   });
   if (extensionOf(zip) !== ".zip") throw new CollectionError(`Flow's collection download was not a ZIP (${extensionOf(zip)}).`);
@@ -1301,14 +1301,15 @@ async function startTileDownload(page: Page, target: Locator, quality: DownloadQ
   await useOwnDownloadDir(page);
   const before = downloadsNow();
   const download = await openTileMenu(page, target, "Download");
-  await download.click({ timeout: 10_000 });
+  await download.click({ timeout: 10_000 }).catch((err) => { uncertainDownload = true; throw err; });
   const original = page.getByRole("menuitem", { name: UI_NAMES.originalSize }).first();
   if (await original.waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false)) {
     const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: UI_NAMES.upscaled }).first();
     if (quality === "upscaled" && !(await upscaled.isVisible().catch(() => false))) {
+      await page.keyboard.press("Escape").catch(() => {});
       throw new Error("Requested upscale is not available in Flow.");
     }
-    await (quality === "upscaled" ? upscaled : original).click();
+    await (quality === "upscaled" ? upscaled : original).click().catch((err) => { uncertainDownload = true; throw err; });
   }
   return before;
 }
@@ -1328,7 +1329,7 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
     try {
       const tile = await resolve();
       const before = await startTileDownload(page, tile, quality);
-      const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000);
+      const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000).catch((err) => { uncertainDownload = true; throw err; });
       const saved = saveTileDownload(file, targetStem);
       await page.keyboard.press("Escape");
       await scrollToTop(page);
@@ -1337,7 +1338,7 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
       lastError = err;
       await page.keyboard.press("Escape").catch(() => {});
       // A failed take or a menu without Download stays that way: no point going round again.
-      if (/failed in Flow|has no Download item/.test(String(err))) break;
+      if (uncertainDownload || /failed in Flow|has no Download item|Requested upscale/.test(String(err))) break;
       await pause(page, 2000);
     }
   }
@@ -1444,7 +1445,7 @@ function withDownload<T>(fn: () => Promise<T>): Promise<T> {
 function assertDownloadSafe(): void {
   if (uncertainDownload) throw new Error("A previous Flow download timed out and may still arrive. Check Flow and the download folders, then restart Flow MCP before downloading again.");
 }
-export const downloadInProgress = () => uncertainDownload;
+
 
 // Generations given more time than one-at-a-time ones: Flow shares its render time between everything in flight.
 const INFLIGHT_IMAGE_TIMEOUT_MS = 6 * 60_000;
@@ -1840,7 +1841,7 @@ async function downloadSlot(
       try {
         return { page, before: await startTileDownload(page, await resolve(), quality) };
       } catch (err) {
-        if (/failed in Flow/.test(String(err))) throw err;
+        if (uncertainDownload || /failed in Flow|Requested upscale/.test(String(err))) throw err;
         firstError = err;
       }
     } else if (known.id) taken.add(known.id);
@@ -1965,7 +1966,7 @@ async function savePortrait(page: Page, name: string): Promise<string> {
     );
   }
   if (!pressed) throw new Error("Flow never showed the portrait's Download image button");
-  const file = await waitForDownloadedFile(page, before, 90_000);
+  const file = await waitForDownloadedFile(page, before, 90_000).catch((err) => { uncertainDownload = true; throw err; });
   const portrait = join(dir, `${name.replace(/[^\w.-]+/g, "_")}${extensionOf(file)}`);
   renameSync(file, portrait);
   return portrait;
@@ -2132,7 +2133,7 @@ async function downloadScene(page: Page, scene: FlowAsset, targetStem: string): 
   await pause(page, 3000);
   const before = downloadsNow();
   await page.getByRole("button", { name: "Download scene", exact: true }).click();
-  const file = await waitForDownloadedFile(page, before, 600_000);
+  const file = await waitForDownloadedFile(page, before, 600_000).catch((err) => { uncertainDownload = true; throw err; });
   const target = `${targetStem}${extensionOf(file)}`;
   renameSync(file, target);
   await page.getByRole("button", { name: "Back button to go to previous page" }).click().catch(() => {});
