@@ -58,9 +58,8 @@ export interface Job {
   finishedAt?: string;
 }
 
-// A runner either finishes the job itself (edits, extends, continuations, agent batches: they take the Flow tab for
-// themselves) and returns the files, or it only SUBMITS the generation and returns a function that waits for Flow to
-// render it and downloads the result. The queue moves on to the next job as soon as a submit returns.
+// A runner may finish an exclusive job itself, or return a Finish for the remaining render/download work.
+// onRendered releases the generation slot; the job remains running until its final files are saved.
 export type Finish = (onRendered: () => void) => Promise<string[]>;
 export type JobRunner = (job: Job) => Promise<string[] | Finish>;
 
@@ -77,7 +76,7 @@ const GAP_MAX_MS = Math.max(GAP_MIN_MS, envSeconds("FLOW_MCP_SUBMIT_GAP_MAX_S", 
 export const MAX_INFLIGHT = Math.max(1, Math.floor(Number(process.env.FLOW_MCP_MAX_INFLIGHT) || 4));
 
 // Jobs that leave the project grid (edit view, a saved frame, the agent panel) or need the composer for minutes. They
-// start only once nothing else is rendering, and nothing else starts until they are finished.
+// start only once nothing else is rendering or downloading. Once their UI work is done, a Finish can release the page.
 export const isExclusive = (p: SceneParams) => Boolean(p.continue_from || p.agent_scenes || p.edit_asset || p.extend_asset);
 
 const pathKey = (p: string) => {
@@ -90,6 +89,7 @@ export class JobQueue {
   private working = false;
   private changingProject = false;
   private externalDownload = false;
+  private exclusiveRunning = false;
   private inFlight = 0;
   private lastSubmit = 0;
   private gapMs = 0;
@@ -99,7 +99,7 @@ export class JobQueue {
   constructor(private runner: JobRunner) {}
 
   add(params: SceneParams): Job {
-    if (this.changingProject) throw new Error("Flow is changing projects. Wait for the project tool to finish, then retry.");
+    if (this.changingProject) throw new Error("Flow is busy with an exclusive browser operation. Wait for it to finish, then retry.");
     const job: Job = {
       id: randomUUID().slice(0, 8),
       status: "queued",
@@ -124,7 +124,7 @@ export class JobQueue {
 
   async changeProject<T>(change: () => Promise<T>): Promise<T> {
     if (this.changingProject || this.externalDownload || this.list().some((job) => job.status === "queued" || job.status === "running")) {
-      throw new Error("Flow has pending work. Wait for it to finish before changing projects.");
+      throw new Error("Flow has pending work. Wait for it to finish before starting an exclusive browser operation.");
     }
     this.changingProject = true;
     try {
@@ -137,7 +137,7 @@ export class JobQueue {
   // One explicit download may run alongside ordinary generations. It shares the download lock in flow.ts.
   // Project/profile switches and jobs which leave the grid still need all downloads to finish first.
   async backgroundDownload<T>(download: () => Promise<T>): Promise<T> {
-    if (this.changingProject || this.externalDownload || this.list().some((j) => j.status === "running" && isExclusive(j.params) && !j.rendered)) {
+    if (this.changingProject || this.externalDownload || this.exclusiveRunning) {
       throw new Error("Flow has an exclusive operation or another explicit download running. Wait for it to finish, then retry.");
     }
     this.externalDownload = true;
@@ -159,7 +159,7 @@ export class JobQueue {
 
   // Puts a failed or cancelled job back in line with the same settings and file name.
   retry(id: string): Job | undefined {
-    if (this.changingProject) throw new Error("Flow is changing projects. Wait for the project tool to finish, then retry.");
+    if (this.changingProject) throw new Error("Flow is busy with an exclusive browser operation. Wait for it to finish, then retry.");
     const job = this.jobs.get(id);
     if (job?.status === "failed" && job.rendered) throw new Error("This job already rendered in Flow. Use flow_download to recover its files instead of generating again.");
     if (job && (job.status === "failed" || job.status === "cancelled")) {
@@ -275,12 +275,15 @@ export class JobQueue {
         job.status = "running";
         job.attempts++;
         let result: string[] | Finish;
+        this.exclusiveRunning = isExclusive(job.params);
         try {
           result = await this.runner(job);
         } catch (err) {
           this.settle(job, undefined, err);
           this.markSubmit();
           continue;
+        } finally {
+          this.exclusiveRunning = false;
         }
         this.markSubmit();
         if (Array.isArray(result)) {
