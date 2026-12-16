@@ -123,8 +123,8 @@ server.registerTool(
 server.registerTool(
   "flow_cancel",
   {
-    title: "Cancel a queued Flow job",
-    description: "Cancel a job that has not started yet. A running generation cannot be cancelled.",
+    title: "Cancel a Flow job or stop local tracking",
+    description: "Cancel a queued job or abandon tracking an ordinary submitted generation that is still rendering or whose grid is stuck. Does not cancel Google's generation, refund credits, or delete its media. Exclusive editor operations and active downloads cannot be abandoned.",
     inputSchema: shapes.cancel,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
